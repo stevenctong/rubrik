@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """
 Title: add_host_fileset.py
-Description: Registers hosts in Rubrik Security Cloud (RSC) that are not on a cluster yet, updates the certificate of
-the hosts it just registered and of listed hosts already on the cluster that are not CONNECTED, and creates a fileset
-from an existing fileset template on the new hosts and on any listed host already on the cluster that has no fileset
-from that template. Everything is done in bulk, one call per batch of hosts, and each step can also be run on its own.
+Description: Registers hosts that are not on a Rubrik cluster yet, updates the certificate of the hosts it just registered
+and of listed hosts already on the cluster that are not connected, and creates a fileset from an existing fileset template
+on the new hosts and on any listed host already on the cluster that has no fileset from that template. Each step can also
+be run on its own. By default it works through Rubrik Security Cloud (RSC), in bulk, one call per batch of hosts. With
+--cdm-api it works through the CDM REST API of one cluster node instead, where registration is bulk and the certificate
+refresh and the fileset creation are one call per host.
 
 Author: Steven Tong
 GitHub: stevenctong
 Date: 11/20/26
+Updated: 11/24/26
 
 Requires Python 3.9+ and the 'requests' package.
 
-Quick start (run with --dry-run first, it shows the plan and the status CSV and changes nothing in RSC):
+Quick start (run with --dry-run first, it shows the plan and the status CSV and changes nothing in RSC or on the cluster):
   python3 add_host_fileset.py --rsc-service-account-json ./rscp_tong.json --host-csv-path ./winhosts.csv \\
     --cluster-name gp1-alpha --fileset-name 'Windows File Share' --dry-run
   A template name with a space must be in straight quotes ('Windows File Share'). Curly quotes copied from a document
@@ -27,22 +30,22 @@ Any other columns are ignored, and the file is never modified.
 How it works
 1. The hosts come from --host-csv-path (a CSV with a hostname, host, name or sqlhost column) or --hosts.
 2. The host inventory is read once from RSC for ALL clusters (--host-root, WINDOWS_HOST_ROOT by default), with each
-   host's RBS state, cluster, and filesets with the template each fileset came from.
+   host's RBS state, cluster, and filesets with the template each fileset came from. (With --cdm-api it is read from the
+   cluster node instead, for that one cluster only, see the CDM section below.)
 3. The fileset template (--fileset-name or --fileset-template-id) is looked up on --cluster-name. It must already
-   exist and is never created or changed.
+   exist and is never created or changed. (With --cdm-api it is looked up on the CDM cluster, and its id is the CDM id.)
 4. Each listed host goes into one of these lists:
-     Not registered   not in the inventory on any cluster. It is registered to --cluster-name (bulkRegisterHost), has its
+     Not registered   not in the inventory on any cluster. It is registered to --cluster-name (bulkRegisterHostAsync), has its
                       certificate updated (bulkUpdateHost), and then gets the fileset.
      On the cluster   already registered to --cluster-name. It is not registered again. If it has no fileset from
                       the template it gets one, and if it already has one it is skipped.
      Different cluster  registered only to another cluster. It is reported and nothing is done for it, so a host is
-                      never registered to two clusters by mistake.
+                      never registered to two clusters by mistake. (Not detected with --cdm-api, see below.)
      Ambiguous        more than one host on --cluster-name has that name. It is reported and skipped.
 5. Shows the plan, with the lists highlighted, and asks you to confirm with y or yes in any case (--dry-run shows the
    plan only, --skip-confirm skips the prompt).
 6. Runs three steps in this order, each one call per --batch-size hosts, and a failed call does not stop the others:
-     1. Register the hosts in the Not registered list (bulkRegisterHost). RSC returns each host's id. With
-        --register-host-async the asynchronous call (bulkRegisterHostAsync) is used instead, see below.
+     1. Register the hosts in the Not registered list with the asynchronous call (bulkRegisterHostAsync), see below.
      2. Update the certificate (bulkUpdateHost with isUpdateCertAndAgentIdEnabled) of: the hosts that were just
         registered (only those whose registration was confirmed), and the listed hosts already on --cluster-name whose
         RBS state is not CONNECTED. A host already on the cluster that is CONNECTED is left alone, and so is one whose
@@ -51,8 +54,8 @@ How it works
         call and the failure is recorded.
      3. Create the fileset on every host that needs it (bulkCreateFilesets): the newly registered hosts and the
         hosts already on the cluster that lack it. A host whose registration failed or was not confirmed is skipped.
-Asynchronous registration (--register-host-async): RSC accepts the request and registers the hosts in the background, so
-the call returns quickly. If the reply lists the hosts with ids, they are Added and the certificate and fileset steps run as
+Asynchronous registration: RSC accepts the request and registers the hosts in the background, so
+the call returns quickly. This is the only way the RSC path registers hosts (there is no synchronous option). If the reply lists the hosts with ids, they are Added and the certificate and fileset steps run as
 normal. If it does not, the hosts are marked Add submitted (not yet confirmed), their certificate and fileset steps are
 Not done (rerun later), and the run exits 0 (nothing went wrong, it is only unfinished). Nothing is polled or retried: rerun
 the script later and the hosts that registered are then on the cluster and get their certificate update and fileset. A host
@@ -71,11 +74,14 @@ filesets of that cluster, and then:
                 already Refreshing is left alone. --force-rbs-update refreshes every listed host.
      fileset    POST /v1/fileset {templateId, hostId}, one call per host, --cdm-pause-sec apart, for the new hosts and the hosts
                 that have no live fileset from the template. Relic (deleted) filesets do not count.
-It works with the full run and with each --do-only flag, and --batch-size, --batch-delay-sec, the timeouts, --dry-run and the status
-CSV all apply. The CDM host list covers only the cluster of the node, so a
-host that is registered to a different cluster is NOT detected: it looks unregistered and registration is attempted. The final
-check reads the host and fileset lists again from the cluster. The template is looked up on the cluster by name
-(GET /v1/fileset_template, the CDM id looks like FilesetTemplate:::<uuid>, not the RSC id), or --fileset-template-id with that id.
+With --cdm-api the --do-only flags, --dry-run, --skip-confirm, --force-rbs-update, the timeouts and the status CSV all work as
+before. --batch-size and --batch-delay-sec apply only to the registration, the one bulk call. The refresh and the fileset creation
+are one call per host, so they use --cdm-pause-sec instead. The CDM registration is asynchronous too. The CDM host list covers only the cluster of the node, so a host that is registered to a different
+cluster is NOT detected: it looks unregistered and registration is attempted. The inventory is the one place the CDM path
+differs: it reads this cluster only, and the final check reads the host and fileset lists again from the node. The template is
+looked up on the cluster by name (GET /v1/fileset_template). Its CDM id looks like FilesetTemplate:::<uuid>, not the RSC id, so
+--fileset-template-id must be the CDM id in this mode. Statuses here are the cluster's own (Connected, Refreshing ...) and are
+shown in upper case. The CDM calls were checked against a real cluster for the full run on two hosts.
 One step only: --do-only-register-host, --do-only-update-rbs or --do-only-create-fileset run just that step, and they
 cannot be combined.
   --do-only-register-host   register the Not registered hosts and stop. No fileset template is needed.
@@ -87,15 +93,15 @@ cannot be combined.
   Both of these read the host inventory first and act only on hosts that are already registered. A listed host that is
   not registered yet is flagged (hostStatus Not registered, nothing done for it, and the exit code is 1), and nothing is
   registered. Use --do-only-register-host, or a run with no --do-only flag, to register it.
-After the last change a fresh inventory is read once (all clusters) and the status CSV is updated with what RSC shows
-now for each listed host, in three columns: finalHostState (Registered on <cluster>, Not found, or On a different
+After the last change a fresh inventory is read once (all clusters, or the one CDM cluster with --cdm-api) and the status CSV
+is updated with what RSC (or the CDM cluster) shows now for each listed host, in three columns: finalHostState (Registered on <cluster>, Not found, or On a different
 cluster), finalRbsState (the RBS state, for example CONNECTED) and finalFileset (Has fileset, No fileset, or n/a when no
 template was used). It is a snapshot taken right after the last call, not a wait: a host just registered, or one whose
 certificate was just updated, may not show CONNECTED yet, so rerun the script later to see where it settled. It does not
 change the exit code. It is skipped for a dry run, a cancelled run, and a run that sent nothing.
 No SLA is assigned, so the new filesets are unprotected. Assign one afterwards, for example with set_sla_sql_fileset.py.
 
-IMPORTANT: This registers real hosts and creates filesets. Run with --dry-run first to see the lists.
+IMPORTANT: This registers real hosts, updates certificates and creates filesets. Run with --dry-run first to see the lists.
 
 What a full run prints (two new hosts, one call per step, then the final check):
   Plan
@@ -103,16 +109,18 @@ What a full run prints (two new hosts, one call per step, then the final check):
     Steps:                    register hosts -> update certificate -> create fileset
     Fileset template:         Windows File Share
     Hosts listed:             2
-    Hosts to register:        2 (in 1 call(s) of up to 50)
+    Hosts to register:        2 (in 1 call(s) of up to 10)
     Certificates to update:   2 (2 newly registered, 0 already on the cluster that are not CONNECTED), in 1 call(s) ...
-    Filesets to create:       2 (2 on new hosts, 0 on hosts already on the cluster), in 1 call(s) of up to 50
+    Filesets to create:       2 (2 on new hosts, 0 on hosts already on the cluster), in 1 call(s) of up to 10
     Already have the fileset: 0
     On a different cluster:   0 (not touched)
     NOT REGISTERED, will be added to gp1-alpha and given the fileset (2):
       gp1-fs-01.rubrikdemo.com, gp1-fs-02.rubrikdemo.com
   Continue? Type y or yes (any case) to make these changes: y
   Registering 2 host(s) to gp1-alpha
-    Register call 1/1: 2 host(s) sent, RSC listed 2
+    Submitting RSC async registration batch 1/1: hosts 1-2 of 2 (2 host(s)). Waiting up to 1800s (30 minutes) for the API reply.
+    Last registration batch. Host status is checked in the final inventory, not between batches.
+    Register call 1/1 (async): 2 host(s) sent, RSC listed 2 (took 2s)
   Updating the certificate of 2 host(s)
     Certificate call 1/1: 2 host(s) sent, RSC listed 2
   Creating the fileset on 2 host(s)
@@ -126,6 +134,21 @@ What a full run prints (two new hosts, one call per step, then the final check):
   finalFileset Has fileset 2
   (each of those is a small count table, shown here on one line)
 
+What a --cdm-api run prints (the same two new hosts; the node address was read from RSC for --cluster-name):
+  Connected to RSC: https://gp1-rscp.rubrikdemo.com
+  Cluster 'gp1-alpha' (ba522459-...): reading its nodes from RSC
+    Nodes: 172.24.37.14 (OK), 172.24.37.12 (OK), 172.24.37.11 (OK), 172.24.37.13 (OK)
+  Connected to the CDM cluster through node 172.24.37.14
+  Looking up fileset template 'Windows File Share' on the CDM cluster
+  Reading the Windows hosts and filesets of the CDM cluster (this cluster only)
+  Plan  (Cluster: gp1-alpha (CDM REST API, --cdm-api), Hosts to register: 2, Certificates to refresh: 2 ... one call per host, 1s apart)
+  Submitting CDM async registration batch 1/1: hosts 1-2 of 2 (2 host(s)). Waiting up to 1800s (30 minutes) for the API reply.
+  Register call 1/1 (CDM): 2 host(s) sent, the cluster listed 2 (took 2s)
+  Refresh 1/2 gp1-fs-01.rubrikdemo.com: CONNECTED (took 2s)
+  Fileset 1/2 gp1-fs-01.rubrikdemo.com: Fileset:::0b6a38c4-... (took 0s)
+  Final state (from a fresh inventory): Registered on gp1-alpha 2, CONNECTED 2, Has fileset 2
+  CDM session deleted.
+
 Status CSV (one new file per run): <prefix>host_fileset_status-<timestamp>.csv, one row per host, written before
 anything is sent (so a dry run shows what WOULD be done), rewritten after the registration step, and rewritten at the
 end. If the run is interrupted (Ctrl+C) the file is finalized first, and anything not confirmed says so.
@@ -134,7 +157,7 @@ end. If the run is interrupted (Ctrl+C) the file is finalized first, and anythin
   hostStatus       Not registered, On cluster, Different cluster, or Ambiguous on cluster
   rbsState         RBS connection state from the inventory read at the start (CONNECTED, DISCONNECTED ...), blank for
                    a host that was not registered yet. The state after the run is finalRbsState
-  hostAddStatus    Already added, To be added, Added, Add submitted (not yet confirmed) with --register-host-async, Add
+  hostAddStatus    Already added, To be added, Added, Add submitted (not yet confirmed: the registration was accepted and runs in the background), Add
                    failed, Add not confirmed, Add not confirmed (timed out: RSC
                    did not answer in time and may still have registered the host, see finalHostState), Cancelled (not sent), Interrupted
                    (not confirmed), or Not added (different cluster / more than one host with this name / this run does
@@ -162,9 +185,9 @@ end. If the run is interrupted (Ctrl+C) the file is finalized first, and anythin
   osType, hostId, clusterId, detail (the reason for a failure or a note)
 The source host CSV is not modified.
 
-Exit code: 0 when every step that was sent succeeded. 1 if any call failed, a host was not confirmed in RSC's reply, or a
-listed host was not touched (registered to a different cluster, more than one host with that name, or, in a
---do-only-update-rbs or --do-only-create-fileset run, not registered at all). The final
+Exit code: 0 when every step that was sent succeeded. 1 if any call failed, a host was not confirmed in the reply of RSC (or of
+the CDM cluster), or a listed host was not touched (registered to a different cluster, more than one host with that name, or,
+in a --do-only-update-rbs or --do-only-create-fileset run, not registered at all). The final
 inventory check never changes it, so a host that is still CONNECTING or DISCONNECTED is not an error. A dry run and a
 cancelled run exit 0, and Ctrl+C exits 130 after finalizing the status CSV. A single-step run (--do-only-...) follows
 the same rules for the step it ran.
@@ -179,9 +202,11 @@ Things to know
   before creating the filesets. The captured certificate updates were all on hosts that had just been registered, so
   re-issuing one on a host that is CONNECTED (--force-rbs-update) is untested: try it on one host first, for example
   --hosts host01 --do-only-update-rbs --force-rbs-update --dry-run.
-- Between the batches of one step the script waits --batch-delay-sec (60 seconds by default, 0 for none) before each batch
-  after the first, so RSC can finish one call before the next arrives. The first batch of a step never waits, and a step with
-  one batch never pauses. Each call's result line also shows how long it took.
+- Bulk calls are sequential: the script waits for each API reply or timeout before starting the next batch, with no
+  host-status polling between batches. It waits --batch-delay-sec (60 seconds by default, 0 for none) before every batch
+  after the first within each step. The first batch of a step never waits, and a step with one batch never pauses.
+  Registration prints the host-number range, total host count, reply timeout and next-batch delay before each call.
+  Each call's result line also shows how long it took.
 - How long each bulk call waits for RSC to answer: registration 1800 seconds (30 minutes), certificate update 900 (15
   minutes), fileset creation 900 (15 minutes). The plan shows them and the console repeats the one in use before each call.
   --timeout-sec <seconds> sets all three at once, and --register-host-timeout-sec, --update-rbs-timeout-sec and
@@ -189,7 +214,12 @@ Things to know
   not confirmed (timed out), not failed, because RSC may still do it: check finalHostState, finalRbsState or finalFileset in
   the status CSV (or RSC) and rerun. A smaller --batch-size makes each call shorter. The inventory and lookup calls wait 300
   seconds and are not affected.
-- bulkRegisterHost returns a host id for every host it registered. bulkCreateFilesets returns the new fileset ids
+- With --cdm-api the node address is read from RSC, so the service account must be allowed to read the cluster's nodes there
+  (or give --cdm-cluster-address and RSC is not contacted). The CDM calls (login, register, refresh, create fileset, delete
+  the session) were run against a real cluster for two new hosts. Not yet run in CDM mode: a large batch, a host that is
+  already registered, the other-cluster case (not detected), and --register-host-timeout-sec on a slow cluster.
+- bulkRegisterHostAsync is expected to return a host id for the hosts it accepted, but that reply was not in any capture. If it
+  returns none, the hosts are Add submitted and a rerun finishes them. bulkCreateFilesets returns the new fileset ids
   but not which host each belongs to, so they are matched to hosts by the order sent, and a count mismatch is flagged.
 
 Examples (add --dry-run to any of them to see the plan without sending anything)
@@ -228,10 +258,10 @@ Examples (add --dry-run to any of them to see the plan without sending anything)
   python3 add_host_fileset.py --rsc-service-account-json ./rsc-sa.json --cluster-name cluster01 \\
     --hosts host01.example.com,host02.example.com --fileset-name Windows_Share
 
-  # Register with the asynchronous call: RSC registers the hosts in the background and the call returns quickly. Rerun
-  # later (this same command) to update their certificates and create the fileset once they are registered
+  # Only the registration: RSC registers the hosts in the background and the call returns quickly. Rerun the full command
+  # later to update their certificates and create the fileset once they are registered
   python3 add_host_fileset.py --rsc-service-account-json ./rsc-sa.json --cluster-name cluster01 \\
-    --host-csv-path ./hosts.csv --fileset-name Windows_Share --register-host-async
+    --host-csv-path ./hosts.csv --do-only-register-host
 
   # CDM REST API: the node address is read from RSC for the cluster name. Register in bulk, refresh each host that is not
   # Connected, create the fileset
@@ -295,7 +325,7 @@ OUT_COLUMNS = ['host', 'cluster', 'hostStatus', 'rbsState', 'hostAddStatus', 'ce
                'hostId', 'clusterId', 'detail']
 PLAN_LIST_LIMIT = 50
 IN_PROGRESS_STATES = ('CONNECTED', 'unknown', 'REFRESHING')   # a certificate update is not needed for these without --force-rbs-update
-DEFAULT_REGISTER_TIMEOUT = 1800   # seconds to wait for each bulkRegisterHost call
+DEFAULT_REGISTER_TIMEOUT = 1800   # seconds to wait for each bulkRegisterHostAsync call
 DEFAULT_CDM_PAUSE = 1             # seconds between the per-host CDM calls (refresh, fileset creation)
 DEFAULT_BATCH_DELAY = 60           # seconds to pause between the batches of one step
 DEFAULT_CALL_TIMEOUT = 900        # seconds to wait for each bulkUpdateHost and bulkCreateFilesets call
@@ -399,18 +429,7 @@ Q_CLUSTER_NODES = '''query ClusterNodesListQuery($uuid: UUID!) {
     }
   }'''
 
-M_REGISTER_HOSTS = '''mutation AddPhysicalHostMutation($clusterUuid: String!, $hosts: [HostRegisterInput!]!) {
-    bulkRegisterHost(input: {clusterUuid: $clusterUuid, hosts: $hosts}) {
-      data {
-        hostSummary {
-          id
-          hostname
-        }
-      }
-    }
-  }'''
-
-M_REGISTER_HOSTS_ASYNC = '''mutation AddPhysicalHostAsyncMutation($clusterUuid: String!, $hosts: [HostRegisterInput!]!) {
+M_REGISTER_HOSTS = '''mutation AddPhysicalHostAsyncMutation($clusterUuid: String!, $hosts: [HostRegisterInput!]!) {
     bulkRegisterHostAsync(input: {clusterUuid: $clusterUuid, hosts: $hosts}) {
       output {
         items {
@@ -761,7 +780,8 @@ def cdm_authenticate(ctx):
     POST /api/v1/service_account/session with the client_id and client_secret. Sets the bearer token and the session id."""
     args = ctx.args
     path = args.rsc_service_account_json
-    say('Reading Service Account file: %s' % path)
+    if args.cdm_cluster_address:
+        say('Reading Service Account file: %s' % path)   # with a node given RSC is not contacted, so this is the only read
     try:
         with open(path, encoding='utf-8-sig') as handle:
             sa = json.load(handle)
@@ -857,8 +877,9 @@ def cdm_paged(ctx, path, params):
 
 def cdm_get_cluster(ctx):
     """The CDM cluster id and a display name. The host list reports primaryClusterId, and 'local' in the query means this
-    cluster, so the id comes from the hosts. Returns (id or 'local', the address shown to the user)."""
-    return CDM_CLUSTER_ID, ctx.cdm_address
+    cluster, so the id comes from the hosts. Returns (id or 'local', the cluster name shown to the user: --cluster-name when it
+    was given, otherwise the node address)."""
+    return CDM_CLUSTER_ID, ctx.args.cluster_name or ctx.cdm_address
 
 
 def cdm_get_template(ctx):
@@ -914,7 +935,7 @@ def cdm_inventory(ctx, template_id):
                 for f in by_host.get(ikey(h.get('id')), [])]
         out.append({
             'id': h.get('id'), 'name': h.get('hostname') or h.get('name'), 'osType': h.get('operatingSystemType'),
-            'cluster': {'id': CDM_CLUSTER_ID, 'name': ctx.cdm_address},
+            'cluster': {'id': CDM_CLUSTER_ID, 'name': ctx.args.cluster_name or ctx.cdm_address},
             'connectionStatus': {'connectivity': cdm_status_to_state(h.get('statusEnum') or h.get('status')),
                                  'timestampMillis': h.get('lastRefreshTimeStamp')},
             'physicalChildConnection': {'edges': kids},
@@ -932,7 +953,10 @@ def cdm_register_hosts(ctx, rows, cluster_id):
     say('  Each registration call waits up to %ds (%s) for the cluster to answer. To change it, rerun with --register-host-timeout-sec <seconds>, or --timeout-sec <seconds> for every step.'
         % (timeout, format_duration(timeout)))
     for number, batch in enumerate(calls, 1):
-        started = pause_before_batch(ctx, number, len(calls), 'registration')
+        pause_before_batch(ctx, number, len(calls), 'registration')
+        announce_registration_batch(number, len(calls), batch, len(rows), ctx.args.batch_size, timeout,
+                                    ctx.args.batch_delay_sec, 'CDM async')
+        started = time.monotonic()
         try:
             reply = cdm_call(ctx, 'POST', '/v1/host/bulk_background', body=[{'hostname': r['host'], 'osType': os_type} for r in batch],
                              read_timeout=timeout)
@@ -1301,21 +1325,35 @@ def chunks(items, size):
     return [items[i:i + size] for i in range(0, len(items), size)]
 
 
+def announce_registration_batch(number, total, batch, total_hosts, size, timeout, delay, api):
+    first = (number - 1) * size + 1
+    last = first + len(batch) - 1
+    say('  Submitting %s registration batch %d/%d: hosts %d-%d of %d (%d host(s)). Waiting up to %ds (%s) for the API reply.' % (
+        api, number, total, first, last, total_hosts, len(batch), timeout, format_duration(timeout)))
+    if number < total:
+        say('  After the reply or timeout, the next batch waits %ds (--batch-delay-sec). Host status is not polled between batches.' % delay)
+    else:
+        say('  Last registration batch. Host status is checked in the final inventory, not between batches.')
+
+
 def register_hosts(ctx, rows, cluster_id):
-    """Register the hosts in one bulkRegisterHost call per batch. A failed call does not stop the others."""
+    """Register the hosts in one bulkRegisterHostAsync call per batch. RSC accepts the request and registers the hosts in the
+    background, so a host that comes back with its id is Added, and one that does not is submitted and finished by a rerun. A
+    failed call does not stop the others."""
     calls = chunks(rows, ctx.args.batch_size)
     timeout = ctx.timeouts['register']
-    is_async = ctx.args.register_host_async
-    if is_async:
-        say('  Registering with the asynchronous call (--register-host-async): RSC accepts the request and registers the hosts in the background.')
+    say('  Registering with the asynchronous call (bulkRegisterHostAsync): RSC accepts the request and registers the hosts in the background.')
     say('  Each registration call waits up to %ds (%s) for RSC to answer. To change it, rerun with --register-host-timeout-sec <seconds>, or --timeout-sec <seconds> for every step.'
         % (timeout, format_duration(timeout)))
     for number, batch in enumerate(calls, 1):
-        started = pause_before_batch(ctx, number, len(calls), 'registration')
+        pause_before_batch(ctx, number, len(calls), 'registration')
+        announce_registration_batch(number, len(calls), batch, len(rows), ctx.args.batch_size, timeout,
+                                    ctx.args.batch_delay_sec, 'RSC async')
+        started = time.monotonic()
         try:
-            data = invoke_rsc(ctx, M_REGISTER_HOSTS_ASYNC if is_async else M_REGISTER_HOSTS,
+            data = invoke_rsc(ctx, M_REGISTER_HOSTS,
                               {'clusterUuid': cluster_id, 'hosts': [{'hostname': r['host']} for r in batch]}, read_timeout=timeout)
-            items = (dig(data, 'bulkRegisterHostAsync', 'output', 'items') if is_async else dig(data, 'bulkRegisterHost', 'data')) or []
+            items = dig(data, 'bulkRegisterHostAsync', 'output', 'items') or []
             by_name = {ikey(dig(i, 'hostSummary', 'hostname')): dig(i, 'hostSummary', 'id') for i in items}
             for r in batch:
                 host_id = by_name.get(ikey(r['host']))
@@ -1323,7 +1361,7 @@ def register_hosts(ctx, rows, cluster_id):
                     r['hostId'] = host_id
                     r['hostAddStatus'] = 'Added'
                     r['rbsState'] = 'unknown'
-                elif is_async:
+                else:
                     # The request was accepted and RSC registers the host in the background. Nothing more can be done until
                     # the host shows up as registered, so its certificate and fileset steps wait for a rerun.
                     r['hostAddStatus'] = 'Add submitted (not yet confirmed)'
@@ -1332,14 +1370,9 @@ def register_hosts(ctx, rows, cluster_id):
                     r['detail'] = ('Asynchronous registration submitted. The reply did not give this host id, so it is not confirmed. '
                                    'Rerun later: once it is registered it is "on the cluster" and gets its certificate update and fileset. '
                                    'If it never appears, check the Rubrik Backup Service on the host and its network path to the cluster.')
-                else:
-                    r['hostAddStatus'] = 'Add not confirmed'
-                    r['certUpdateStatus'] = 'Not updated (host add not confirmed)'
-                    r['filesetStatus'] = 'Not created (host add not confirmed)'
-                    r['detail'] = 'RSC accepted the call but did not list this host in its reply (it listed %d host(s))' % len(items)
-            say('  Register call %d/%d%s: %d host(s) sent, RSC listed %d%s%s' % (
-                number, len(calls), ' (async)' if is_async else '', len(batch), len(items),
-                ', so the rest are submitted and will register in the background' if is_async and len(items) < len(batch) else '', took(started)))
+            say('  Register call %d/%d (async): %d host(s) sent, RSC listed %d%s%s' % (
+                number, len(calls), len(batch), len(items),
+                ', so the rest are submitted and will register in the background' if len(items) < len(batch) else '', took(started)))
         except requests.exceptions.ReadTimeout:
             # The request was sent and RSC did not answer in time. The hosts may well have been registered anyway.
             for r in batch:
@@ -1463,7 +1496,8 @@ def print_usage_summary():
     say('  The steps run in this order: register hosts, update certificates, create the fileset. After the last change a fresh')
     say('  inventory is read (a snapshot, not a wait) and the status CSV gets each host final RBS state and whether it has the fileset.')
     say('  --force-rbs-update updates the certificate of every listed host on the cluster, CONNECTED or not.')
-    say('  --register-host-async registers in the background and returns quickly. Rerun later for the certificate and fileset steps.')
+    say('  Hosts are registered with the asynchronous call: RSC registers them in the background. A host that does not come back with its id')
+    say('  is marked submitted and gets its certificate update and fileset on a rerun.')
     say('  --cdm-api (with --cluster-name, the node address is read from RSC) does the whole run through the CDM REST API instead of RSC:')
     say('  bulk register, then refresh each host that is not Connected and create the fileset one host at a time (--cdm-pause-sec).')
     say('  One step only: --do-only-register-host, --do-only-update-rbs (no fileset name needed) or --do-only-create-fileset.')
@@ -1482,18 +1516,17 @@ def build_parser():
                     'and on listed hosts on the cluster that lack it. Any one step can be run alone with --do-only-...',
         epilog='IMPORTANT: this registers real hosts, updates certificates and creates filesets. Run with --dry-run first.',
         allow_abbrev=False)
-    parser.add_argument('--rsc-service-account-json', help='Path to the RSC Service Account JSON (client_id, client_secret, access_token_uri). Required.')
-    parser.add_argument('--cluster-name', '--clusterName', dest='cluster_name', help='Exact name of the cluster to work on. Hosts are registered to it, and certificates are updated and filesets created for hosts on it. A host registered only to another cluster is never changed. Required.')
+    parser.add_argument('--rsc-service-account-json', help='Path to the RSC Service Account JSON. Required. RSC reads client_id, client_secret and access_token_uri. With --cdm-api the same file logs in to the cluster node, using only client_id and client_secret.')
+    parser.add_argument('--cluster-name', '--clusterName', dest='cluster_name', help='Exact name of the cluster to work on. Hosts are registered to it, and certificates are updated and filesets created for hosts on it. A host registered only to another cluster is never changed (not detected with --cdm-api). Required, except with --cdm-api when --cdm-cluster-address is given.')
     parser.add_argument('--hosts', nargs='+', metavar='HOST', help='Host names (exact match, case-insensitive). Space or comma separated. The CSV wins if both are given.')
     parser.add_argument('--host-csv-path', help='Host CSV with a hostname, host, name or sqlhost column. It is not modified.')
     parser.add_argument('--fileset-name', help="Name of the existing fileset template on --cluster-name (exact match, case-insensitive). Put a name with a space in straight quotes, for example --fileset-name 'Windows File Share'. Never created or changed. Not needed with --do-only-register-host or --do-only-update-rbs.")
-    parser.add_argument('--fileset-template-id', help='ID of the existing fileset template, instead of --fileset-name.')
-    parser.add_argument('--host-root', choices=['WINDOWS_HOST_ROOT', 'LINUX_HOST_ROOT'], default='WINDOWS_HOST_ROOT', help='Host type to read the inventory and the template for. Default: WINDOWS_HOST_ROOT')
-    parser.add_argument('--batch-size', type=int, default=50, help='Hosts per bulk call, used for each of the three steps. A failed call does not stop the others. Default: 50')
-    parser.add_argument('--batch-delay-sec', type=int, default=DEFAULT_BATCH_DELAY, help='Seconds to wait before each batch after the first, within each step (register, certificate update, fileset creation), so RSC can finish one call before the next arrives. Default: 60. Use 0 for no pause. The first batch of a step never waits, and a step with only one batch never pauses.')
-    parser.add_argument('--timeout-sec', type=int, default=None, help='How many seconds to wait for RSC to answer each bulk call, for all three steps (register, update certificate, create fileset). The default is 1800 for the registration and 900 for the other two. A step flag below (--register-host-timeout-sec, --update-rbs-timeout-sec, --create-fileset-timeout-sec) overrides this for that step. A timeout does not mean the call failed, RSC may still do it, so check the final state and rerun.')
-    parser.add_argument('--register-host-async', action='store_true', help='Register the hosts with the asynchronous call (bulkRegisterHostAsync) instead of the default synchronous one. RSC accepts the request and completes the registration in the background, so the call returns quickly. If the reply lists the hosts with their ids they are treated as added and the certificate and fileset steps run. If it does not, the hosts are marked Add submitted (not yet confirmed) and their certificate and fileset steps are left for a rerun, once the hosts show up as registered. Nothing is polled or retried. Registration still needs the Rubrik Backup Service installed and reachable on each host.')
-    parser.add_argument('--register-host-timeout-sec', type=int, default=None, help='How many seconds to wait for RSC to answer each host registration call (bulkRegisterHost). Default: 1800 (30 minutes), or --timeout-sec if given. A timeout does not mean the registration failed, RSC may still register the hosts, so check the final inventory or the status CSV.')
+    parser.add_argument('--fileset-template-id', help='ID of the existing fileset template, instead of --fileset-name. With --cdm-api this must be the CDM id (FilesetTemplate:::<uuid>), not the RSC id.')
+    parser.add_argument('--host-root', choices=['WINDOWS_HOST_ROOT', 'LINUX_HOST_ROOT'], default='WINDOWS_HOST_ROOT', help='Host type to read the inventory and the template for (with --cdm-api it selects Windows or Linux hosts). Default: WINDOWS_HOST_ROOT')
+    parser.add_argument('--batch-size', type=int, default=10, help='Hosts per bulk call, used for each of the three steps (with --cdm-api only for registration; the other two use one call per host). Calls run sequentially: wait for each API reply or timeout, then --batch-delay-sec before the next batch. Default: 10')
+    parser.add_argument('--batch-delay-sec', type=int, default=DEFAULT_BATCH_DELAY, help='Seconds to wait before each batch after the first, within each step (register, certificate update, fileset creation), so RSC can finish one call before the next arrives. Default: 60. Use 0 for no pause. The first batch of a step never waits, and a step with only one batch never pauses. With --cdm-api it only applies to the registration, since the other steps are one call per host (see --cdm-pause-sec).')
+    parser.add_argument('--timeout-sec', type=int, default=None, help='How many seconds to wait for RSC (or the CDM cluster with --cdm-api) to answer each call, for all three steps (register, update certificate, create fileset). The default is 1800 for the registration and 900 for the other two. A step flag below (--register-host-timeout-sec, --update-rbs-timeout-sec, --create-fileset-timeout-sec) overrides this for that step. A timeout does not mean the call failed, RSC may still do it, so check the final state and rerun.')
+    parser.add_argument('--register-host-timeout-sec', type=int, default=None, help='How many seconds to wait for RSC to answer each host registration call (bulkRegisterHostAsync). Default: 1800 (30 minutes), or --timeout-sec if given. A timeout does not mean the registration failed, RSC may still register the hosts, so check the final inventory or the status CSV.')
     parser.add_argument('--update-rbs-timeout-sec', type=int, default=None, help='How many seconds to wait for RSC to answer each certificate update call (bulkUpdateHost). Default: 900 (15 minutes), or --timeout-sec if given. A timeout does not mean the update failed, RSC may still apply it.')
     parser.add_argument('--create-fileset-timeout-sec', type=int, default=None, help='How many seconds to wait for RSC to answer each fileset creation call (bulkCreateFilesets). Default: 900 (15 minutes), or --timeout-sec if given. A timeout does not mean the creation failed, RSC may still create it.')
     parser.add_argument('--csv-output-prefix', default='./rubrik_', help='Location and prefix for the status CSV. The name and timestamp are appended. The directory must exist. Default: ./rubrik_')
@@ -1506,7 +1539,7 @@ def build_parser():
     parser.add_argument('--cdm-pause-sec', type=int, default=DEFAULT_CDM_PAUSE, help='With --cdm-api, seconds to pause between the one-host-at-a-time calls (the certificate refresh and the fileset creation). Default: 1. Registration is one bulk call per batch and uses --batch-delay-sec instead.')
     parser.add_argument('--cdm-fileset-filter', default='', help='With --cdm-api, narrow the fileset list read from the cluster to filesets whose name matches this text (the CDM name filter). Default: no name filter, all live filesets are read and matched to the template by its id, so this is rarely needed, and it only speeds up a cluster with very many filesets.')
     parser.add_argument('--verify-ssl', action='store_true', help='Verify the TLS certificate. Off by default, so self-signed certificates work.')
-    parser.add_argument('--dry-run', action='store_true', help='Show the plan and write the status CSV (it shows what WOULD be done), but send nothing to RSC. No final check is made.')
+    parser.add_argument('--dry-run', action='store_true', help='Show the plan and write the status CSV (it shows what WOULD be done), but send nothing to RSC or the cluster. No final check is made.')
     parser.add_argument('--skip-confirm', action='store_true', help='Skip the confirmation prompt (y or yes).')
     return parser
 
@@ -1521,8 +1554,6 @@ def run(ctx):
     if args.cdm_api:
         if not args.cdm_cluster_address and not args.cluster_name:
             die('--cdm-api needs --cluster-name (the node address is then read from RSC) or --cdm-cluster-address (a node of the CDM cluster).')
-        if args.register_host_async:
-            die('--register-host-async is the RSC asynchronous call. With --cdm-api the registration is already asynchronous (POST /v1/host/bulk_background), so drop it.')
         if args.cdm_pause_sec < 0:
             die('--cdm-pause-sec must be 0 or greater.')
     elif not args.cluster_name:
@@ -1641,7 +1672,7 @@ def run_after_login(ctx, names, only, do_register, do_cert, do_fileset, steps):
     if do_register:
         say('  Hosts to register:        %d (in %d call(s) of up to %d)%s' % (
             len(new_rows), (len(new_rows) + args.batch_size - 1) // args.batch_size, args.batch_size,
-            ', asynchronous: submitted and registered in the background' if args.register_host_async else ''))
+            ', asynchronous: submitted and registered in the background'))
     if do_cert:
         if args.cdm_api:
             say('  Certificates to refresh:  %d (%d newly registered, %d already on the cluster%s), one call per host, %ds apart' % (
