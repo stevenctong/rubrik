@@ -1,43 +1,48 @@
 #!/usr/bin/env python3
 """
 Title: delete_fileset_host.py
-Description: Lists the Windows hosts and filesets in Rubrik Security Cloud (RSC), and deletes filesets and then hosts from a
+Description: Lists the Windows and Linux hosts and filesets in Rubrik Security Cloud (RSC), and deletes filesets and then hosts from a
 CSV. Filesets are deleted through RSC (bulkDeleteFileset), with their snapshots expired immediately by default. Hosts are
-then deleted from the Rubrik CDM cluster through the CDM REST API (POST /v1/host/bulk-delete), or through RSC
-(bulkDeleteHost) with --rsc-api. Each deletion step can also be run on its own.
+then deleted through RSC (bulkDeleteHost) by default, or through the CDM REST API of one cluster (POST /v1/host/bulk-delete)
+with --cdm-api. Each deletion step can also be run on its own.
 
 Author: Steven Tong
 GitHub: stevenctong
 Date: 11/30/26
-Updated: 11/30/26
+Updated: 12/1/26 (RSC default for hosts, --cdm-api, Windows and Linux)
 
 Requires Python 3.9+ and the 'requests' package.
 
 The flow has three kinds of run:
-  1. No --csv-path, no --sla: writes a CSV of every Windows host and fileset in RSC (all clusters), with each fileset's
-     effective SLA, and stops. Nothing is changed.
+  1. No --csv-path, no --sla: writes a CSV of every Windows and Linux host and fileset in RSC (all clusters), with each
+     fileset's effective SLA and the host's osType, and stops. Nothing is changed. --windows-only or --linux-only lists just
+     one of the two.
        python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json
+       python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json --linux-only
   2. --sla <name>: the same CSV, limited to the filesets whose effective SLA name is <name> (exact, case-insensitive; an
      inherited SLA counts) and to the hosts that own them. Nothing is changed.
        python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json --sla 'Bronze'
   3. --csv-path <file>: deletes what is in the CSV. Review the CSV first (delete the rows you want to keep), then run with
-     --dry-run, then without it. Hosts are deleted through the CDM REST API of --cluster-name by default:
-       python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json --cluster-name cluster01 \\
+     --dry-run, then without it. Hosts are deleted through RSC by default, on any cluster:
+       python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \\
          --csv-path ./rubrik_windows_fileset_inventory_sla_Bronze-2026-11-30_120000.csv --dry-run
-     Or delete the hosts through RSC instead (any cluster, --cluster-name optional):
-       python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json --rsc-api \\
-         --csv-path ./rubrik_windows_fileset_inventory-2026-11-30_120000.csv --dry-run
-     Filesets only, or hosts only (no --cluster-name needed for filesets only):
-       python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json --csv-path ./hosts.csv --do-only-delete-fileset
-       python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json --cluster-name cluster01 --csv-path ./hosts.csv --do-only-delete-host
-     Keep the snapshots of the deleted filesets as relics instead of expiring them:
+     Limit the deletion to the hosts on one cluster (a host on another cluster is skipped):
        python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json --cluster-name cluster01 \\
-         --csv-path ./hosts.csv --relic-snapshots
+         --csv-path ./rubrik_windows_fileset_inventory-2026-11-30_120000.csv --dry-run
+     Or delete the hosts through the CDM REST API of one cluster instead (--cluster-name required):
+       python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json --cdm-api --cluster-name cluster01 \\
+         --csv-path ./rubrik_windows_fileset_inventory-2026-11-30_120000.csv --dry-run
+     Filesets only, or hosts only:
+       python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json --csv-path ./hosts.csv --do-only-delete-fileset
+       python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json --csv-path ./hosts.csv --do-only-delete-host
+     Keep the snapshots of the deleted filesets as relics instead of expiring them:
+       python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json --csv-path ./hosts.csv --relic-snapshots
 
 How a deletion run (3) works
 1. The CSV is read. It needs a hostId column, and a filesetId column for the filesets (the CSVs from runs 1 and 2 and the status
    CSV of a deletion run all have them). Hosts and filesets are matched by id, never by name.
-2. The Windows host and fileset inventory is read fresh from RSC, and the script prints how many hosts and filesets are in the
+2. The Windows and Linux host and fileset inventory is read fresh from RSC (always both, so every host in the CSV is found,
+   --windows-only and --linux-only are not allowed here), and the script prints how many hosts and filesets are in the
    CSV, how many are still in RSC and how many are already gone.
 3. Shows the plan and asks you to confirm with y or yes (--dry-run shows the plan only, --skip-confirm skips the prompt).
 4. Deletes the filesets in the CSV through RSC, --batch-size per call, one call at a time. Each call waits for RSC to answer (or
@@ -45,17 +50,17 @@ How a deletion run (3) works
    (preserveSnapshots=false). --relic-snapshots keeps them instead, as relics in Unmanaged Objects.
 5. Reads the inventory again (a snapshot, or a wait with --wait-for-filesets-sec) to see which filesets RSC has removed.
 6. Deletes the hosts, --batch-size per call, one of two ways:
-     - default: from the CDM cluster named by --cluster-name, through its REST API (POST /v1/host/bulk-delete, by CDM host id,
-       found from the host name),
-     - with --rsc-api: through RSC (bulkDeleteHost, by RSC host id). --cluster-name is optional then, and limits the deletion to
-       that cluster when given.
+     - default: through RSC (bulkDeleteHost, by RSC host id). --cluster-name is optional, and limits the deletion to that
+       cluster when given,
+     - with --cdm-api: from the CDM cluster named by --cluster-name (required), through its REST API (POST /v1/host/bulk-delete,
+       by CDM host id, found from the host name).
    A host is deleted only when it has NO filesets left in RSC. A host is skipped, with the reason in the status CSV, when:
      - it still has a fileset that is not in the CSV (only the filesets in the CSV are ever deleted),
      - a fileset from the CSV is still in RSC (deletion not finished or failed),
      - it is registered to a different cluster than --cluster-name (when --cluster-name is given),
-     - (CDM path only) it is not found, or found more than once, on the CDM cluster.
-   Afterward the host list is read again (CDM host list, or the RSC inventory with --rsc-api) to confirm each host is gone. The
-   reply of the delete call is not trusted.
+     - (--cdm-api only) it is not found, or found more than once, on the CDM cluster.
+   Afterward the host list is read again (the RSC inventory, or the CDM host list with --cdm-api) to confirm each host is gone.
+   The reply of the delete call is not trusted.
 7. Writes the status CSV and prints a summary. The exit code is 1 when anything was skipped, failed, or is still present.
 
 Only the filesets and hosts in the CSV are changed. A fileset or host that is no longer in RSC is reported as already gone.
@@ -66,10 +71,10 @@ One step only:
   --do-only-delete-fileset   delete the filesets in the CSV, no host deletion, --cluster-name not needed
   --do-only-delete-host      delete the hosts in the CSV that have no filesets left, no fileset deletion
 
-CDM host deletion (the default) goes through the REST API of one cluster node. The node address is read from RSC for
+CDM host deletion (--cdm-api) goes through the REST API of one cluster node. The node address is read from RSC for
 --cluster-name (or give one with --cdm-cluster-address), and the same service account JSON logs in to it (client_id and
 client_secret). The CDM reply of POST /v1/host/bulk-delete was not captured, so any 2xx answer counts as accepted and the
-re-read of the host list decides whether the host is gone. With --rsc-api none of this is used.
+re-read of the host list decides whether the host is gone. Without --cdm-api none of this is used.
 
 Authentication uses an RSC Service Account JSON (client_id, client_secret, access_token_uri):
   RSC Settings -> Users -> Service Account -> create one with an appropriate role, download the JSON.
@@ -97,9 +102,9 @@ PLAN_LIST_LIMIT = 20
 DEFAULT_BATCH_DELAY = 60      # seconds to pause between the batches of one step
 DEFAULT_CALL_TIMEOUT = 900    # seconds to wait for each bulk call
 WAIT_POLL_SEC = 30            # seconds between inventory checks with --wait-for-filesets-sec
-INVENTORY_COLUMNS = ['host', 'cluster', 'connectivity', 'filesetName', 'filesetId', 'filesetTemplate', 'effectiveSla',
+INVENTORY_COLUMNS = ['host', 'osType', 'cluster', 'connectivity', 'filesetName', 'filesetId', 'filesetTemplate', 'effectiveSla',
                      'hostId', 'clusterId']
-STATUS_COLUMNS = ['host', 'cluster', 'filesetName', 'filesetId', 'effectiveSla', 'filesetStatus', 'finalFileset',
+STATUS_COLUMNS = ['host', 'osType', 'cluster', 'filesetName', 'filesetId', 'effectiveSla', 'filesetStatus', 'finalFileset',
                   'filesetDetail', 'hostStatus', 'finalHost', 'hostDetail', 'hostId', 'cdmHostId', 'clusterId']
 
 ### GRAPHQL ###
@@ -152,6 +157,12 @@ Q_HOST_INVENTORY = '''query HostFilesetInventoryQuery($hostRoot: HostRoot!, $fir
                   name
                 }
                 ... on WindowsFileset {
+                  filesetTemplate {
+                    id
+                    name
+                  }
+                }
+                ... on LinuxFileset {
                   filesetTemplate {
                     id
                     name
@@ -385,41 +396,65 @@ def get_cluster(ctx, name):
     return nodes[0]['id'], nodes[0]['name']
 
 
+def host_roots(args):
+    """The (host root, OS label) pairs to read: both by default, one with --windows-only or --linux-only. A deletion run
+    (--csv-path) never has either flag, so it always reads both and every host in the CSV can be found."""
+    roots = []
+    if not args.linux_only:
+        roots.append(('WINDOWS_HOST_ROOT', 'Windows'))
+    if not args.windows_only:
+        roots.append(('LINUX_HOST_ROOT', 'Linux'))
+    return roots
+
+
+def os_scope(args):
+    """'Windows', 'Linux' or 'Windows and Linux', for messages."""
+    return ' and '.join(label for _, label in host_roots(args))
+
+
+def file_label(args):
+    """'windows', 'linux' or 'host', for the name of the inventory CSV."""
+    roots = host_roots(args)
+    return roots[0][1].lower() if len(roots) == 1 else 'host'
+
+
 def read_inventory(ctx):
-    """Every Windows host on every cluster with its live filesets and each fileset's effective SLA (relic, replicated and KUPR
-    hosts and ghost or relic filesets excluded). Returns a list of dicts: hostId, host, cluster, clusterId, connectivity and
-    filesets (id, name, template, sla, slaId)."""
-    variables = {
-        'hostRoot': 'WINDOWS_HOST_ROOT',
-        'first': PAGE_SIZE,
-        'filter': [
-            {'field': 'IS_RELIC', 'texts': ['false']},
-            {'field': 'IS_REPLICATED', 'texts': ['false']},
-            {'field': 'IS_KUPR_HOST', 'texts': ['false']},
-        ],
-        'childFilter': [
-            {'field': 'IS_GHOST', 'texts': ['false']},
-            {'field': 'IS_RELIC', 'texts': ['false']},
-        ],
-    }
+    """Every Windows and Linux host (or one of them with --windows-only or --linux-only) on every cluster, with its live filesets
+    and each fileset's effective SLA (relic, replicated and KUPR hosts and ghost or relic filesets excluded). One query per host
+    root. Returns a list of dicts: hostId, host, os (Windows or Linux), cluster, clusterId, connectivity and filesets (id, name,
+    template, sla, slaId)."""
     hosts = []
-    for node in paginate(ctx, Q_HOST_INVENTORY, variables, 'physicalHosts'):
-        if not node or not node.get('id'):
-            continue
-        filesets = []
-        for edge in dig(node, 'physicalChildConnection', 'edges') or []:
-            fs = (edge or {}).get('node') or {}
-            if not fs.get('id'):
+    for root, label in host_roots(ctx.args):
+        variables = {
+            'hostRoot': root,
+            'first': PAGE_SIZE,
+            'filter': [
+                {'field': 'IS_RELIC', 'texts': ['false']},
+                {'field': 'IS_REPLICATED', 'texts': ['false']},
+                {'field': 'IS_KUPR_HOST', 'texts': ['false']},
+            ],
+            'childFilter': [
+                {'field': 'IS_GHOST', 'texts': ['false']},
+                {'field': 'IS_RELIC', 'texts': ['false']},
+            ],
+        }
+        for node in paginate(ctx, Q_HOST_INVENTORY, variables, 'physicalHosts'):
+            if not node or not node.get('id'):
                 continue
-            filesets.append({
-                'id': fs['id'], 'name': fs.get('name') or '', 'template': dig(fs, 'filesetTemplate', 'name') or '',
-                'sla': dig(fs, 'effectiveSlaDomain', 'name') or '', 'slaId': dig(fs, 'effectiveSlaDomain', 'id') or '',
+            filesets = []
+            for edge in dig(node, 'physicalChildConnection', 'edges') or []:
+                fs = (edge or {}).get('node') or {}
+                if not fs.get('id'):
+                    continue
+                filesets.append({
+                    'id': fs['id'], 'name': fs.get('name') or '', 'template': dig(fs, 'filesetTemplate', 'name') or '',
+                    'sla': dig(fs, 'effectiveSlaDomain', 'name') or '', 'slaId': dig(fs, 'effectiveSlaDomain', 'id') or '',
+                })
+            hosts.append({
+                'hostId': node['id'], 'host': node.get('name') or '', 'os': label, 'cluster': dig(node, 'cluster', 'name') or '',
+                'clusterId': dig(node, 'cluster', 'id') or '', 'connectivity': dig(node, 'connectionStatus', 'connectivity') or '',
+                'filesets': filesets,
             })
-        hosts.append({
-            'hostId': node['id'], 'host': node.get('name') or '', 'cluster': dig(node, 'cluster', 'name') or '',
-            'clusterId': dig(node, 'cluster', 'id') or '', 'connectivity': dig(node, 'connectionStatus', 'connectivity') or '',
-            'filesets': filesets,
-        })
     return hosts
 
 
@@ -536,9 +571,10 @@ def cdm_paged(ctx, path, params):
 
 
 def read_cdm_hosts(ctx):
-    """The Windows hosts of the CDM cluster (this cluster only, primary_cluster_id=local)."""
-    return cdm_paged(ctx, '/v1/host', {'operating_system_type': 'Windows', 'primary_cluster_id': 'local',
-                                      'sort_by': 'hostname', 'sort_order': 'asc'})
+    """The hosts of the CDM cluster (this cluster only, primary_cluster_id=local), Windows and Linux. No operating system filter
+    is sent: the hosts are matched by name, and the CDM value for the Linux type was not captured. The cost is a longer host
+    list to read and to match against, and a Windows and a Linux host with the same name on one cluster counts as ambiguous."""
+    return cdm_paged(ctx, '/v1/host', {'primary_cluster_id': 'local', 'sort_by': 'hostname', 'sort_order': 'asc'})
 
 
 def index_cdm_hosts(cdm_hosts):
@@ -557,8 +593,8 @@ def inventory_rows(hosts):
     """One row per fileset, and one row for a host that has no filesets."""
     rows = []
     for h in hosts:
-        base = {'host': h['host'], 'cluster': h['cluster'], 'connectivity': h['connectivity'], 'hostId': h['hostId'],
-                'clusterId': h['clusterId']}
+        base = {'host': h['host'], 'osType': h['os'], 'cluster': h['cluster'], 'connectivity': h['connectivity'],
+                'hostId': h['hostId'], 'clusterId': h['clusterId']}
         if not h['filesets']:
             rows.append(dict(base))
         for f in h['filesets']:
@@ -570,10 +606,14 @@ def run_inventory(ctx):
     args = ctx.args
     if args.cluster_name:
         say('--cluster-name is only used when deleting. The inventory covers every cluster.', 'yellow')
-    say('Reading the Windows host and fileset inventory from RSC (all clusters)...')
+    scope = os_scope(args)
+    say('Reading the %s host and fileset inventory from RSC (all clusters)...' % scope)
     hosts = read_inventory(ctx)
     total_filesets = sum(len(h['filesets']) for h in hosts)
-    say('RSC has %d Windows host(s) with %d fileset(s).' % (len(hosts), total_filesets))
+    for _, label in host_roots(args):
+        say('  %s: %d host(s), %d fileset(s)' % (label, sum(1 for h in hosts if h['os'] == label),
+                                                 sum(len(h['filesets']) for h in hosts if h['os'] == label)))
+    say('RSC has %d %s host(s) with %d fileset(s).' % (len(hosts), scope, total_filesets))
     if args.sla:
         matched = []
         for h in hosts:
@@ -589,9 +629,9 @@ def run_inventory(ctx):
         hosts = matched
         say("Filtered to the effective SLA '%s': %d host(s), %d fileset(s)." % (
             args.sla, len(hosts), sum(len(h['filesets']) for h in hosts)))
-        name = 'windows_fileset_inventory_sla_%s' % slug(args.sla)
+        name = '%s_fileset_inventory_sla_%s' % (file_label(args), slug(args.sla))
     else:
-        name = 'windows_fileset_inventory'
+        name = '%s_fileset_inventory' % file_label(args)
     path = '%s%s-%s.csv' % (args.csv_output_prefix, name, ctx.out_time)
     rows = inventory_rows(hosts)
     write_csv(path, rows, INVENTORY_COLUMNS)
@@ -643,7 +683,7 @@ def read_csv_rows(path):
         seen.add(key)
         out.append({'hostId': host_id, 'filesetId': fileset_id, 'host': cell(r, 'host', 'hostname', 'name'),
                     'cluster': cell(r, 'cluster'), 'filesetName': cell(r, 'filesetname'), 'effectiveSla': cell(r, 'effectivesla'),
-                    'clusterId': cell(r, 'clusterid')})
+                    'clusterId': cell(r, 'clusterid'), 'osType': cell(r, 'ostype')})
     if not out:
         die('CSV has no rows with a hostId: %s' % path)
     return out
@@ -655,7 +695,8 @@ def build_rows(csv_rows, inv_by_id, fs_index, do_fileset):
     for r in csv_rows:
         host = inv_by_id.get(ikey(r['hostId']))
         row = {
-            'host': r['host'] or (host or {}).get('host', ''), 'cluster': r['cluster'] or (host or {}).get('cluster', ''),
+            'host': r['host'] or (host or {}).get('host', ''), 'osType': (host or {}).get('os', '') or r.get('osType', ''),
+            'cluster': r['cluster'] or (host or {}).get('cluster', ''),
             'filesetName': r['filesetName'], 'filesetId': r['filesetId'], 'effectiveSla': r['effectiveSla'],
             'filesetStatus': '', 'finalFileset': '', 'filesetDetail': '', 'hostStatus': '', 'finalHost': '', 'hostDetail': '',
             'hostId': r['hostId'], 'cdmHostId': '', 'clusterId': r['clusterId'] or (host or {}).get('clusterId', ''),
@@ -677,8 +718,8 @@ def build_rows(csv_rows, inv_by_id, fs_index, do_fileset):
 def plan_hosts(ctx, rows, inv_by_id, csv_fs_ids, cdm_by_name, cluster_id, pending_ok):
     """Decide, for each host in the CSV, whether it can be deleted now. pending_ok is True before the fileset step: the filesets in
     the CSV that RSC still lists are about to be deleted, so they do not block the host yet. cluster_id is None when no
-    --cluster-name was given (--rsc-api), so the cluster check is not made. cdm_by_name is the CDM host index for the default
-    path, or None with --rsc-api, where the RSC host id is used and no CDM host is looked up. Returns lower-case hostId ->
+    --cluster-name was given (RSC path only), so the cluster check is not made. cdm_by_name is the CDM host index with --cdm-api,
+    or None on the default RSC path, where the RSC host id is used and no CDM host is looked up. Returns lower-case hostId ->
     dict(status, detail, cdmId (the CDM host id, CDM path only), deleteId (the id sent to the delete call), name, finalHost)."""
     plan = {}
     for r in rows:
@@ -708,7 +749,7 @@ def plan_hosts(ctx, rows, inv_by_id, csv_fs_ids, cdm_by_name, cluster_id, pendin
             entry['detail'] = '%d fileset(s) from the CSV are still in RSC (deletion not finished or failed)' % len(host['filesets'])
             continue
         if cdm_by_name is None:
-            # --rsc-api: RSC deletes by its own host id, so there is no CDM host to find
+            # the default RSC path: RSC deletes by its own host id, so there is no CDM host to find
             entry['status'] = 'To be deleted'
             entry['deleteId'] = host['hostId']
             continue
@@ -771,10 +812,10 @@ def print_plan(ctx, csv_rows, rows, inv_by_id, fs_index, plan, do_fileset, do_ho
         gone = [p for p in plan.values() if p['status'] == 'Already gone']
         calls = len(chunks(to_delete, args.batch_size))
         after = ' once their filesets are gone from RSC' if do_fileset else ''
-        if args.rsc_api:
-            target = "RSC bulkDeleteHost (cluster '%s' only)" % cluster_name if cluster_name else 'RSC bulkDeleteHost (any cluster)'
+        if args.cdm_api:
+            target = "the CDM REST API of cluster '%s'" % cluster_name
         else:
-            target = "CDM cluster '%s'" % cluster_name
+            target = "RSC bulkDeleteHost (cluster '%s' only)" % cluster_name if cluster_name else 'RSC bulkDeleteHost (any cluster)'
         say('  Hosts to delete:         %d through %s%s, in %d call(s) of up to %d' % (
             len(to_delete), target, after, calls, args.batch_size))
         say('  Hosts skipped:           %d' % len(skipped))
@@ -865,10 +906,10 @@ def refresh_filesets(rows, hosts):
 
 
 def delete_hosts(ctx, plan, rows):
-    """One call per batch: POST /v1/host/bulk-delete with the CDM host ids (the default), or the RSC bulkDeleteHost mutation with
-    the RSC host ids (--rsc-api). Then the host list is read again (CDM or RSC) to see which hosts are gone. The reply of the call
+    """One call per batch: the RSC bulkDeleteHost mutation with the RSC host ids (the default), or POST /v1/host/bulk-delete with
+    the CDM host ids (--cdm-api). Then the host list is read again (RSC or CDM) to see which hosts are gone. The reply of the call
     is not trusted."""
-    rsc = bool(ctx.args.rsc_api)
+    rsc = not ctx.args.cdm_api
     where = 'RSC' if rsc else 'the CDM cluster'
     targets = [p for p in plan.values() if p['status'] == 'To be deleted']
     if not targets:
@@ -965,19 +1006,20 @@ def run_delete(ctx, do_fileset, do_host):
     csv_fs_ids = set(ikey(r['filesetId']) for r in csv_rows if r['filesetId'])
 
     cluster_id = cluster_name = None
-    cdm_by_name = None if args.rsc_api else {}   # None means the hosts are deleted through RSC (--rsc-api)
+    cdm_by_name = {} if args.cdm_api else None   # None means the hosts are deleted through RSC, the default
     if do_host and args.cluster_name:
         cluster_id, cluster_name = get_cluster(ctx, args.cluster_name)
-    if do_host and not args.rsc_api:
+    if do_host and args.cdm_api:
         cdm_authenticate(ctx, cluster_id, cluster_name)
-        say('Reading the Windows hosts of the CDM cluster...')
+        say('Reading the hosts of the CDM cluster...')
         cdm_by_name = index_cdm_hosts(read_cdm_hosts(ctx))
 
-    say('Reading the Windows host and fileset inventory from RSC (all clusters)...')
+    scope = os_scope(args)
+    say('Reading the %s host and fileset inventory from RSC (all clusters)...' % scope)
     hosts = read_inventory(ctx)
     inv_by_id = {ikey(h['hostId']): h for h in hosts}
     fs_index = {ikey(f['id']): h for h in hosts for f in h['filesets']}
-    say('RSC has %d Windows host(s) with %d fileset(s).' % (len(hosts), len(fs_index)))
+    say('RSC has %d %s host(s) with %d fileset(s).' % (len(hosts), scope, len(fs_index)))
 
     rows = build_rows(csv_rows, inv_by_id, fs_index, do_fileset)
     plan = plan_hosts(ctx, rows, inv_by_id, csv_fs_ids, cdm_by_name, cluster_id, pending_ok=do_fileset) if do_host else {}
@@ -1035,17 +1077,19 @@ def run_delete(ctx, do_fileset, do_host):
 def print_usage_summary():
     say('')
     say('delete_fileset_host.py', 'cyan')
-    say('List Windows hosts and filesets in RSC, then delete the filesets (RSC) and the hosts (CDM) listed in a CSV.')
+    say('List Windows and Linux hosts and filesets in RSC, then delete the filesets and the hosts listed in a CSV (both through RSC by default).')
     say('')
     say('  1. List everything:      python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json')
     say("  2. List one SLA:         python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json --sla 'Bronze'")
     say('  3. Delete from the CSV:  python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \\')
-    say('                             --cluster-name cluster01 --csv-path ./rubrik_windows_fileset_inventory-<time>.csv --dry-run')
-    say('     Hosts through RSC instead of the cluster: replace --cluster-name with --rsc-api (any cluster).')
+    say('                             --csv-path ./rubrik_windows_fileset_inventory-<time>.csv --dry-run')
+    say('     --cluster-name is optional here: without it the hosts on any cluster are deleted, with it only that cluster.')
+    say('     Hosts through the cluster CDM REST API instead of RSC: add --cdm-api (needs --cluster-name).')
     say('')
-    say('  Runs 1 and 2 only write a CSV (effective SLA per fileset, all clusters). Edit it to keep only what you want to delete.')
+    say('  Runs 1 and 2 only write a CSV (effective SLA per fileset, all clusters, Windows and Linux). Edit it to keep only what you')
+    say('  want to delete. Add --windows-only or --linux-only to list just one OS (inventory runs only).')
     say('  Run 3 deletes the filesets in the CSV through RSC (snapshots expired immediately, or --relic-snapshots to keep them),')
-    say('  then deletes the hosts through the CDM REST API of --cluster-name, or through RSC with --rsc-api.')
+    say('  then deletes the hosts through RSC (bulkDeleteHost), or through the CDM REST API of --cluster-name with --cdm-api.')
     say('  A host is deleted only if no fileset is left on it.')
     say('  --do-only-delete-fileset or --do-only-delete-host runs one step. Add --dry-run first. You confirm with y or yes.')
     say("  Run 'python3 delete_fileset_host.py --help' for every option.")
@@ -1054,14 +1098,17 @@ def print_usage_summary():
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description='List the Windows hosts and filesets in RSC to a CSV (all, or one effective SLA with --sla), then delete the '
-                    'filesets in a CSV through RSC (snapshots expired immediately by default) and the hosts through the CDM REST API.',
+        description='List the Windows and Linux hosts and filesets in RSC to a CSV (all, or one effective SLA with --sla), then delete the '
+                    'filesets in a CSV through RSC (snapshots expired immediately by default) and then the hosts, through RSC '
+                    '(default) or the CDM REST API of one cluster (--cdm-api).',
         epilog='IMPORTANT: run 3 (--csv-path) deletes real filesets and hosts. Run with --dry-run first.',
         allow_abbrev=False)
     parser.add_argument('--rsc-service-account-json', help='Path to the RSC Service Account JSON. Required. RSC reads client_id, client_secret and access_token_uri. The same file logs in to the CDM cluster node, using only client_id and client_secret.')
-    parser.add_argument('--cluster-name', '--clusterName', dest='cluster_name', help='Exact name of the cluster the hosts are deleted from (through its CDM REST API). Required with --csv-path to delete hosts, unless --do-only-delete-fileset or --rsc-api. A host registered to a different cluster is skipped. With --rsc-api it is optional and limits the deletion to that cluster. Not used for the inventory runs, which cover every cluster.')
-    parser.add_argument('--rsc-api', action='store_true', help='Delete the hosts through RSC (bulkDeleteHost, by RSC host id) instead of the CDM REST API. --cluster-name is then optional: without it the hosts on any cluster are deleted, with it only the hosts on that cluster. Nothing is read from the CDM cluster, and the final check reads the RSC inventory.')
+    parser.add_argument('--cluster-name', '--clusterName', dest='cluster_name', help='Exact name of a cluster. Optional for the host deletion through RSC (the default): without it the hosts on any cluster are deleted, with it only the hosts on that cluster, and a host on another cluster is skipped. Required with --cdm-api, which deletes through that cluster\'s REST API. Not used for the inventory runs, which cover every cluster, or for the fileset deletion.')
+    parser.add_argument('--cdm-api', action='store_true', help='Delete the hosts through the CDM REST API of --cluster-name (POST /v1/host/bulk-delete, by CDM host id) instead of RSC (bulkDeleteHost, the default). Requires --cluster-name. The node address is read from RSC, or given with --cdm-cluster-address, and the same service account logs in to it. The final check reads the CDM host list. The filesets are still deleted through RSC.')
     parser.add_argument('--sla', help='Inventory run only: limit the CSV to the filesets whose effective SLA name is this (exact, case-insensitive, an inherited SLA counts) and to the hosts that own them.')
+    parser.add_argument('--windows-only', action='store_true', help='Inventory run only: list only the Windows hosts and filesets. By default both Windows and Linux are listed. Cannot be combined with --linux-only or --csv-path (a deletion run always reads both, so every host in the CSV is found).')
+    parser.add_argument('--linux-only', action='store_true', help='Inventory run only: list only the Linux hosts and filesets. By default both Windows and Linux are listed. Cannot be combined with --windows-only or --csv-path (a deletion run always reads both, so every host in the CSV is found).')
     parser.add_argument('--csv-path', help='The CSV to delete from, as written by an inventory run or a previous deletion run. It needs a hostId column and a filesetId column. It is not modified. Without it the script only writes an inventory CSV.')
     parser.add_argument('--relic-snapshots', action='store_true', help='Keep the snapshots of the deleted filesets as relics in Unmanaged Objects (preserveSnapshots=true). Without it the snapshots are expired immediately.')
     parser.add_argument('--do-only-delete-fileset', dest='do_only_fileset', action='store_true', help='Only delete the filesets in the CSV, then stop. No host deletion and no --cluster-name needed.')
@@ -1070,7 +1117,7 @@ def build_parser():
     parser.add_argument('--batch-delay-sec', type=int, default=DEFAULT_BATCH_DELAY, help='Seconds to wait before each call after the first, within each step. Default: 60. Use 0 for no pause.')
     parser.add_argument('--timeout-sec', type=int, default=None, help='How many seconds to wait for RSC (fileset delete) or the CDM cluster (host delete) to answer each call. Default: 900. A timeout does not mean the call failed, so check the final state.')
     parser.add_argument('--wait-for-filesets-sec', type=int, default=0, help='After the fileset step, keep reading the RSC inventory every 30 seconds for up to this many seconds, until the submitted filesets are gone, before the host step. Default: 0 (read once, and skip hosts whose filesets are still listed; rerun with --do-only-delete-host later).')
-    parser.add_argument('--cdm-cluster-address', help='Optional: the IP address or host name of the CDM node to use for the host deletion. Without it the node address is read from RSC for --cluster-name.')
+    parser.add_argument('--cdm-cluster-address', help='Optional, with --cdm-api: the IP address or host name of the CDM node to use for the host deletion. Without it the node address is read from RSC for --cluster-name.')
     parser.add_argument('--csv-output-prefix', default='./rubrik_', help='Location and prefix for the output CSVs. The name and timestamp are appended. The directory must exist. Default: ./rubrik_')
     parser.add_argument('--verify-ssl', action='store_true', help='Verify the TLS certificate. Off by default, so self-signed certificates work.')
     parser.add_argument('--dry-run', action='store_true', help='Show the plan and write the status CSV, but delete nothing. The CDM cluster is logged in to and read, nothing is sent to delete.')
@@ -1094,6 +1141,11 @@ def run(ctx):
         die('Use only one of --do-only-delete-fileset and --do-only-delete-host.')
     if args.csv_path and args.sla:
         die('--sla only applies to the inventory run. Filter first, then pass the CSV it wrote with --csv-path.')
+    if args.windows_only and args.linux_only:
+        die('Use only one of --windows-only and --linux-only. Without either, both Windows and Linux are listed.')
+    if args.csv_path and (args.windows_only or args.linux_only):
+        die('--windows-only and --linux-only only apply to the inventory run. A deletion run reads both Windows and Linux, so every '
+            'host in the CSV is found. Filter the CSV when you write it, then pass it with --csv-path.')
     if not args.csv_path:
         for flag, on in (('--do-only-delete-fileset', args.do_only_fileset), ('--do-only-delete-host', args.do_only_host),
                          ('--relic-snapshots', args.relic_snapshots)):
@@ -1101,16 +1153,13 @@ def run(ctx):
                 die('%s needs --csv-path. Without a CSV the script only writes an inventory CSV.' % flag)
     do_fileset = not args.do_only_host
     do_host = not args.do_only_fileset
-    if args.csv_path and do_host and not args.cluster_name and not args.rsc_api:
-        die('Hosts are deleted through the CDM REST API of one cluster by default, so --cluster-name is required. Choose one:\n'
-            '  1. add --cluster-name <cluster>                  delete the hosts through that cluster\'s CDM REST API (the default path)\n'
-            '  2. add --rsc-api                                 delete the hosts through RSC (bulkDeleteHost) instead, on any cluster\n'
-            '                                                   (with --cluster-name too, only the hosts on that cluster are deleted)\n'
-            '  3. add --do-only-delete-fileset                  delete only the filesets, no hosts')
-    if args.rsc_api and args.cdm_cluster_address:
-        die('--cdm-cluster-address is for the CDM host deletion and cannot be used with --rsc-api.')
-    if args.rsc_api and args.do_only_fileset:
-        say('--rsc-api is ignored with --do-only-delete-fileset, no hosts are deleted.', 'yellow')
+    if args.cdm_api and not args.cluster_name:
+        die('--cdm-api deletes the hosts through the CDM REST API of one cluster, so --cluster-name is required with it. Add\n'
+            '--cluster-name <cluster>, or drop --cdm-api to delete the hosts through RSC (the default, any cluster).')
+    if args.cdm_cluster_address and not args.cdm_api:
+        die('--cdm-cluster-address is for the CDM host deletion, so it needs --cdm-api (and --cluster-name).')
+    if args.cdm_api and args.do_only_fileset:
+        say('--cdm-api is ignored with --do-only-delete-fileset, no hosts are deleted.', 'yellow')
     if args.relic_snapshots and not do_fileset:
         say('--relic-snapshots is ignored with --do-only-delete-host, no filesets are deleted.', 'yellow')
     if args.wait_for_filesets_sec and not do_fileset:
