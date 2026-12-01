@@ -51,7 +51,7 @@ Maximum time to wait for all jobs to complete in seconds. Default: 5400.
 Written by Steven Tong for community usage
 GitHub: stevenctong
 Date: 8/3/26
-Updated: 8/3/26
+Updated: 12/1/26
 
 Requires PowerShell 7+.
 
@@ -378,7 +378,11 @@ Write-Host ""
 
 Write-Host "Polling job status until completion..."
 
-$runningStates = @('QUEUED', 'ACQUIRING', 'RUNNING', 'FINISHING', 'TO_CANCEL')
+# Event series statuses differ from job API statuses (e.g. 'Active' while running),
+# so poll until a terminal state is reached rather than matching running states.
+# Partial match (case-insensitive) so variants like Success/Succeeded, Failure/Failed,
+# Canceled/Cancelled are all covered, consistent with the final results block.
+$terminalPattern = 'SUCC|FAIL|CANCEL'
 $startTime = Get-Date
 
 do {
@@ -420,7 +424,7 @@ do {
       Write-Host "[$($result.name) / Elapsed: $elapsedStr] Status: $($result.status)"
     }
 
-    if ($runningStates -contains $result.status) {
+    if ($result.status -notmatch $terminalPattern) {
       $anyRunning = $true
     }
   }
