@@ -49,6 +49,29 @@ fails, the project is reported as FAILED. Rest includes BigQuery's hidden query-
 CollectionMethod column in the CSV shows which method produced each row. Use -NoFallback to try
 only the method selected with -Method.
 
+EXTERNAL TABLES (-SizeExternalTables, optional):
+
+BigQuery stores no data for an external table (the data lives in Cloud Storage, Drive or Bigtable),
+so every BigQuery API reports it as 0 bytes. By default the script only records the table type,
+source format and source URIs (ExternalSourceFormat / ExternalSourceUri) for external tables, and
+only the Bq and Rest methods return them. With -SizeExternalTables the script also:
+
+  - finds external tables with the REST API when the InformationSchema method is used, because
+    TABLE_STORAGE does not return them;
+  - lists the Cloud Storage objects behind each gs:// source URI (Cloud Storage JSON API
+    objects.list, which returns object names and sizes, never contents) and sums their sizes into
+    the ExternalSize* columns, with ExternalObjectCount and ExternalSizeStatus.
+    A '*' wildcard in a URI is honored. Each unique URI is listed once even if several tables
+    share it.
+
+ExternalSizeStatus is OK, PARTIAL (some URIs could not be listed), ERROR, NOT_GCS (the source is
+not Cloud Storage, for example Drive or Bigtable, and is not sized) or NO_URI. The ExternalSize*
+columns are left blank, not 0, when the size is unknown. The external size is reported separately
+and is NOT included in the protectable total. This needs the extra storage.objects.list permission
+(see below), and listing a very large bucket prefix can take a while. A BigQuery dry run is not
+used because it needs bigquery.tables.getData (read access to table data) and can report 0 bytes
+for external tables.
+
 Before collecting anything the script shows the account, the number of projects, and the method
 order, and asks for confirmation. Use -Yes to skip the prompt (required when input is redirected).
 At the end it prints a per-project result table and lists every project that failed or was skipped.
@@ -107,6 +130,12 @@ QUERIES AND COMMANDS RUN (all read-only):
     GET .../projects/<PROJECT>/datasets/<DATASET>/tables
     GET .../projects/<PROJECT>/datasets/<DATASET>/tables/<TABLE>
 
+  -SizeExternalTables (HTTPS GET only, same bearer token):
+
+    GET https://storage.googleapis.com/storage/v1/b/<BUCKET>/o?prefix=<PREFIX>&maxResults=1000 `
+      &fields=items(name,size),nextPageToken
+    (repeated with pageToken until all objects under the prefix are listed)
+
   Common to all methods (gcloud):
 
     gcloud auth print-access-token
@@ -137,7 +166,12 @@ PERMISSIONS (read-only):
   - bigquery.routines.get             (table-label query only; if denied, table labels are
   - bigquery.routines.list             missing but the sizes are still collected)
 
-Suggested roles: roles/bigquery.metadataViewer (+ roles/bigquery.jobUser for InformationSchema).
+  -SizeExternalTables only (on each Cloud Storage bucket used by external tables):
+  - storage.objects.list              (object names and sizes; no object contents are read)
+
+Suggested roles: roles/bigquery.metadataViewer (+ roles/bigquery.jobUser for InformationSchema),
+and roles/storage.objectViewer on the buckets (or a custom role with only storage.objects.list)
+when -SizeExternalTables is used.
 If the InformationSchema method reports "Access Denied ... at the project level", the account
 only has dataset-level access; with fallback enabled the script moves on to Bq, then Rest.
 
@@ -213,6 +247,12 @@ project). Normally not needed.
 InformationSchema method only. Skip the extra TABLE_OPTIONS query that retrieves table-level labels.
 Dataset-level labels are still collected.
 
+.PARAMETER SizeExternalTables
+Optional. Size BigQuery external tables by listing the Cloud Storage objects behind their gs://
+source URIs (needs storage.objects.list on those buckets). Adds the ExternalSize*,
+ExternalObjectCount and ExternalSizeStatus columns. With the InformationSchema method, external
+tables are found through the REST API. See EXTERNAL TABLES in the DESCRIPTION. Off by default.
+
 .PARAMETER Anonymize
 Anonymize data collected.
 
@@ -253,6 +293,14 @@ PS> ./Get-GCPBigQuerySizingInfo.ps1 -ProjectFile ./projectFile.txt
 Log in first if needed, then run for one project:
 PS> gcloud auth login
 PS> ./Get-GCPBigQuerySizingInfo.ps1 -Projects 'my-prod-project'
+
+.EXAMPLE
+Also size external tables (Cloud Storage backed) for a list of projects:
+PS> ./Get-GCPBigQuerySizingInfo.ps1 -Projects 'my-prod-project,my-dev-project' -SizeExternalTables
+
+.EXAMPLE
+Size external tables across all projects without the confirmation prompt:
+PS> ./Get-GCPBigQuerySizingInfo.ps1 -SizeExternalTables -Yes
 
 .EXAMPLE
 Anonymize project, dataset and table names in the output CSV:
@@ -323,6 +371,10 @@ param (
   [Parameter(Mandatory=$false)]
   [switch]$SkipTableLabels,
 
+  # Size external tables by listing the Cloud Storage objects behind them
+  [Parameter(Mandatory=$false)]
+  [switch]$SizeExternalTables,
+
   # Option to anonymize the output files.
   [Parameter(Mandatory=$false)]
   [switch]$Anonymize,
@@ -339,7 +391,7 @@ param (
 )
 
 # Script version: update this with every change to this script.
-$scriptVersion = "1.2.3"
+$scriptVersion = "1.3.0"
 
 # Save the current culture so it can be restored later
 $CurrentCulture = [System.Globalization.CultureInfo]::CurrentCulture
@@ -513,7 +565,8 @@ function Confirm-Collection {
         [string]$Account,
         [string[]]$MethodChain,
         [string]$Source,
-        [bool]$SkipPrompt
+        [bool]$SkipPrompt,
+        [bool]$SizeExternal = $false
     )
     $ids = @($ProjectList | ForEach-Object { $_.projectId })
     Write-Host
@@ -522,6 +575,9 @@ function Confirm-Collection {
     Write-Host "  Projects:  $($ids.Count) ($Source)"
     Write-Host "  Methods:   $($MethodChain -join ' -> ')"
     Write-Host "  Read-only: no GCP resources are changed. InformationSchema runs 'bq query' jobs (negligible cost, visible in job history)."
+    if ($SizeExternal) {
+        Write-Host "  External:  external tables will be sized by listing their Cloud Storage objects (needs storage.objects.list)."
+    }
     $showMax = 25
     foreach ($id in ($ids | Select-Object -First $showMax)) { Write-Host "    $id" }
     if ($ids.Count -gt $showMax) {
@@ -688,6 +744,15 @@ function New-BigQueryRow {
         "CreationTime"             = $CreationTime
         "LastModifiedTime"         = $LastModifiedTime
         "CollectionMethod"         = $CollectionMethod
+        # Filled in only by -SizeExternalTables, for external tables with Cloud Storage sources.
+        # Left empty (not 0) when the size is unknown.
+        "ExternalSizeBytes"        = $null
+        "ExternalSizeGb"           = $null
+        "ExternalSizeTb"           = $null
+        "ExternalSizeGiB"          = $null
+        "ExternalSizeTiB"          = $null
+        "ExternalObjectCount"      = $null
+        "ExternalSizeStatus"       = ""
     }
 }
 
@@ -1025,6 +1090,196 @@ function Get-BigQueryInventoryViaRest {
 }
 
 # ---------------------------------------------------------------------------
+# External table sizing  (-SizeExternalTables)
+# ---------------------------------------------------------------------------
+# BigQuery reports no size for an external table because the data lives in the source system.
+# For Cloud Storage sources (gs:// URIs) the objects are listed with the Cloud Storage JSON API
+# (storage.objects.list) and their sizes are summed. Other sources (Drive, Bigtable) are not sized.
+
+# Sums the size of the objects behind one BigQuery source URI. A URI may contain one '*' wildcard
+# (which matches any characters, including '/'), may be a single object, or may end in '/'.
+function Get-GcsUriSize {
+    param(
+        [string]$Uri,
+        [string]$ProjectId
+    )
+    if ($Uri -notmatch '^gs://([^/]+)/?(.*)$') {
+        return [PSCustomObject]@{ Status = 'NOT_GCS'; Bytes = 0L; Objects = 0L; Error = $null }
+    }
+    $bucket = $Matches[1]
+    $path = $Matches[2]
+
+    $regex = $null
+    $listPrefix = $path
+    $starIndex = $path.IndexOf('*')
+    if ($starIndex -ge 0) {
+        $listPrefix = $path.Substring(0, $starIndex)
+        $regex = '(?s)^' + ([regex]::Escape($path)).Replace('\*', '.*') + '$'
+    } elseif ($path -ne '' -and -not $path.EndsWith('/')) {
+        $regex = '(?s)^' + [regex]::Escape($path) + '$'
+    }
+
+    $bytes = 0L
+    $objects = 0L
+    $pageToken = $null
+    try {
+        do {
+            $listUri = "https://storage.googleapis.com/storage/v1/b/$([uri]::EscapeDataString($bucket))/o?maxResults=1000&fields=items(name,size),nextPageToken&prefix=$([uri]::EscapeDataString($listPrefix))"
+            if ($pageToken) { $listUri += "&pageToken=$([uri]::EscapeDataString($pageToken))" }
+            $resp = Invoke-BqRestGet -Uri $listUri -Headers (Get-RestHeaders -ProjectId $ProjectId)
+            foreach ($item in @($resp.items)) {
+                if (-not $item) { continue }
+                if ($regex -and $item.name -notmatch $regex) { continue }
+                $bytes += ConvertTo-LongOrZero $item.size
+                $objects++
+            }
+            $pageToken = $resp.nextPageToken
+        } while ($pageToken)
+    } catch {
+        return [PSCustomObject]@{ Status = 'ERROR'; Bytes = 0L; Objects = 0L; Error = "$_" }
+    }
+    return [PSCustomObject]@{ Status = 'OK'; Bytes = $bytes; Objects = $objects; Error = $null }
+}
+
+# Fills in the External* columns on every EXTERNAL row. Returns totals across the UNIQUE source URIs
+# so that tables sharing a URI are not double counted in the summary.
+function Add-ExternalTableSizes {
+    param($Rows)
+    $externalRows = @($Rows | Where-Object { $_.TableType -eq 'EXTERNAL' })
+    if ($externalRows.Count -eq 0) {
+        Write-Host "No external tables were found; nothing to size." -ForegroundColor Yellow
+        return [PSCustomObject]@{ Tables = 0; Sized = 0; UniqueUris = 0; UniqueBytes = 0L }
+    }
+    Write-Host "Sizing $($externalRows.Count) external table(s) from their Cloud Storage source URIs..." -ForegroundColor Green
+
+    $cache = @{}
+    $sized = 0
+    $counter = 1
+    foreach ($row in $externalRows) {
+        Write-Progress -ID 7 -Activity "Sizing external tables" -Status "Table $counter of $($externalRows.Count)" -PercentComplete (($counter / $externalRows.Count) * 100)
+        $counter++
+
+        $uris = @("$($row.ExternalSourceUri)" -split ';\s*' | Where-Object { $_ })
+        $totalBytes = 0L
+        $totalObjects = 0L
+        $okCount = 0
+        $errCount = 0
+        foreach ($uri in $uris) {
+            if (-not $cache.ContainsKey($uri)) {
+                Write-Host "  Listing $uri" -ForegroundColor Cyan
+                $cache[$uri] = Get-GcsUriSize -Uri $uri -ProjectId $row.Project
+                if ($cache[$uri].Status -eq 'ERROR') {
+                    Write-Host "WARNING: Failed to list Cloud Storage objects for $uri (table $($row.DatasetId).$($row.TableId) in project $($row.Project)); its external size is left blank: $($cache[$uri].Error)" -ForegroundColor Yellow
+                    $script:bqCollectionWarnings++
+                }
+            }
+            $res = $cache[$uri]
+            if ($res.Status -eq 'OK') {
+                $okCount++
+                $totalBytes += $res.Bytes
+                $totalObjects += $res.Objects
+            } elseif ($res.Status -eq 'ERROR') {
+                $errCount++
+            }
+        }
+
+        $status = 'NO_URI'
+        if ($uris.Count -gt 0) {
+            if ($okCount -eq $uris.Count) { $status = 'OK' }
+            elseif ($okCount -eq 0 -and $errCount -eq 0) { $status = 'NOT_GCS' }
+            elseif ($okCount -eq 0) { $status = 'ERROR' }
+            else { $status = 'PARTIAL' }
+        }
+        $row.ExternalSizeStatus = $status
+        if ($status -eq 'OK' -or $status -eq 'PARTIAL') {
+            $u = ConvertTo-GCPSizeUnits -Value $totalBytes -Prefix "ExternalSize"
+            $row.ExternalSizeBytes = $totalBytes
+            $row.ExternalSizeGb    = $u["ExternalSizeGB"]
+            $row.ExternalSizeTb    = $u["ExternalSizeTB"]
+            $row.ExternalSizeGiB   = $u["ExternalSizeGiB"]
+            $row.ExternalSizeTiB   = $u["ExternalSizeTiB"]
+            $row.ExternalObjectCount = $totalObjects
+            $sized++
+        }
+    }
+    Write-Progress -ID 7 -Activity "Sizing external tables" -Completed
+
+    $uniqueBytes = 0L
+    $uniqueOk = 0
+    foreach ($entry in $cache.GetEnumerator()) {
+        if ($entry.Value.Status -eq 'OK') { $uniqueBytes += $entry.Value.Bytes; $uniqueOk++ }
+    }
+    return [PSCustomObject]@{ Tables = $externalRows.Count; Sized = $sized; UniqueUris = $uniqueOk; UniqueBytes = $uniqueBytes }
+}
+
+# TABLE_STORAGE does not return external tables, so when -SizeExternalTables is used with the
+# InformationSchema method they are found through the REST API (dataset-level metadata access only).
+function Get-ExternalTableRowsViaRest {
+    param(
+        [string]$ProjectId
+    )
+    $rows = New-Object collections.arraylist
+    $labelCollisionsWarned = @{}
+    $base = "https://bigquery.googleapis.com/bigquery/v2/projects/$ProjectId"
+
+    try {
+        $datasets = @(Get-BqRestPaged -BaseUri "$base/datasets" -ItemsProperty 'datasets' -ProjectId $ProjectId)
+    } catch {
+        Write-Host "WARNING: [ExternalTables] Failed to list datasets in project ${ProjectId}; external tables are not included: $_" -ForegroundColor Yellow
+        $script:bqCollectionWarnings++
+        return $rows
+    }
+
+    foreach ($dataset in $datasets) {
+        $datasetId = $dataset.datasetReference.datasetId
+        # Hidden query-result datasets never contain external tables
+        if ($datasetId.StartsWith('_')) { continue }
+
+        $location = $dataset.location
+        $datasetLabels = $dataset.labels
+        if (-not $location) {
+            try {
+                $dsInfo = Invoke-BqRestGet -Uri "$base/datasets/$([uri]::EscapeDataString($datasetId))" -Headers (Get-RestHeaders -ProjectId $ProjectId)
+                $location = $dsInfo.location
+                $datasetLabels = $dsInfo.labels
+            } catch {
+                Write-Host "WARNING: [ExternalTables] Failed to get details for dataset ${ProjectId}:${datasetId}: $_" -ForegroundColor Yellow
+                $script:bqCollectionWarnings++
+            }
+        }
+
+        try {
+            $tables = @(Get-BqRestPaged -BaseUri "$base/datasets/$([uri]::EscapeDataString($datasetId))/tables" -ItemsProperty 'tables' -ProjectId $ProjectId)
+        } catch {
+            Write-Host "WARNING: [ExternalTables] Failed to list tables in dataset ${ProjectId}:${datasetId}: $_" -ForegroundColor Yellow
+            $script:bqCollectionWarnings++
+            continue
+        }
+
+        foreach ($t in @($tables | Where-Object { $_.type -eq 'EXTERNAL' })) {
+            $tableId = $t.tableReference.tableId
+            $info = $null
+            try {
+                $info = Invoke-BqRestGet -Uri "$base/datasets/$([uri]::EscapeDataString($datasetId))/tables/$([uri]::EscapeDataString($tableId))" -Headers (Get-RestHeaders -ProjectId $ProjectId)
+            } catch {
+                Write-Host "WARNING: [ExternalTables] Failed to get details for table ${datasetId}.${tableId} in project ${ProjectId}: $_" -ForegroundColor Yellow
+                $script:bqCollectionWarnings++
+            }
+            try {
+                $row = ConvertFrom-BigQueryTableResource -ProjectId $ProjectId -DatasetId $datasetId -Location $location `
+                    -DatasetLabels $datasetLabels -TableId $tableId -TableType 'EXTERNAL' -TableInfo $info `
+                    -CollectionMethod 'Rest-External' -LabelCollisionsWarned $labelCollisionsWarned
+                $rows.Add($row) | Out-Null
+            } catch {
+                Write-Host "WARNING: [ExternalTables] Failed to process table ${datasetId}.${tableId} in project ${ProjectId}: $_" -ForegroundColor Yellow
+                $script:bqCollectionWarnings++
+            }
+        }
+    }
+    return $rows
+}
+
+# ---------------------------------------------------------------------------
 # Method: InformationSchema  (TABLE_STORAGE via 'bq query', one query per location)
 # ---------------------------------------------------------------------------
 $tableStorageSql = @'
@@ -1232,7 +1487,7 @@ if ($ProjectFile) { $projectSource = "from file $ProjectFile" }
 elseif ($Projects) { $projectSource = 'from -Projects' }
 
 # Show what is about to be processed and ask before collecting anything
-$proceed = Confirm-Collection -ProjectList $projectList -Account $authCheck.Account -MethodChain $methodChain -Source $projectSource -SkipPrompt ([bool]$Yes)
+$proceed = Confirm-Collection -ProjectList $projectList -Account $authCheck.Account -MethodChain $methodChain -Source $projectSource -SkipPrompt ([bool]$Yes) -SizeExternal ([bool]$SizeExternalTables)
 if (-not $proceed) {
   $script:declined = $true
   throw "USER_DECLINED"
@@ -1276,6 +1531,12 @@ foreach ($project in $projectList) {
     }
     if ($result.Success) {
       foreach ($r in $result.Rows) { $bigQueryList.Add($r) | Out-Null }
+      # TABLE_STORAGE does not return external tables; the Bq and Rest methods already do
+      if ($SizeExternalTables -and $m -eq 'InformationSchema') {
+        $extRows = @(Get-ExternalTableRowsViaRest -ProjectId $pid_)
+        foreach ($r in $extRows) { $bigQueryList.Add($r) | Out-Null }
+        Write-Host "  [ExternalTables] Found $($extRows.Count) external table(s) in project $pid_ through the REST API" -ForegroundColor Cyan
+      }
       $totalBQDatasets += $result.Datasets
       $methodUsedByProject[$pid_] = $m
       $status = 'OK'
@@ -1306,6 +1567,13 @@ foreach ($project in $projectList) {
   }
 }
 Write-Progress -ID 1 -Activity "Processing projects" -Completed
+
+# Size external tables before anonymization, which replaces ExternalSourceUri
+$externalSizing = $null
+if ($SizeExternalTables) {
+  Write-Host
+  $externalSizing = Add-ExternalTableSizes -Rows $bigQueryList
+}
 
 if ($Anonymize) {
   $global:anonymizeProperties = @("Project", "DatasetId", "TableId", "ExternalSourceUri")
@@ -1421,8 +1689,21 @@ Write-Host "Total # of BigQuery external tables (not protected, data not in BQ):
 Write-Host "Total # of BigQuery table snapshots (not included in the protectable size below): $totalBQSnapshots" -foregroundcolor yellow
 Write-Host "Total logical size of protectable BQ data (TABLE + MATERIALIZED_VIEW): $totalBQLogicalTb TB" -foregroundcolor green
 Write-Host "Total physical size of protectable BQ data (TABLE + MATERIALIZED_VIEW): $totalBQPhysicalTb TB (0 if physical bytes were not returned)" -foregroundcolor green
+if ($SizeExternalTables -and $externalSizing -and $externalSizing.Tables -gt 0) {
+  $extTb = [math]::Round($externalSizing.UniqueBytes / 1000000000000, 4)
+  $extGb = [math]::Round($externalSizing.UniqueBytes / 1000000000, 2)
+  Write-Host "External tables sized: $($externalSizing.Sized) of $($externalSizing.Tables); $($externalSizing.UniqueUris) unique Cloud Storage source(s) totaling $extGb GB ($extTb TB)" -foregroundcolor green
+  Write-Host "  The external size is NOT part of the protectable total above. Tables sharing a source are counted once here." -ForegroundColor Yellow
+  if ($externalSizing.Sized -lt $externalSizing.Tables) {
+    Write-Host "  $($externalSizing.Tables - $externalSizing.Sized) external table(s) were not sized (non-Cloud Storage source or a listing error); see ExternalSizeStatus in the CSV." -ForegroundColor Yellow
+  }
+}
 if ($methodUsedByProject.Values -contains 'InformationSchema') {
-  Write-Host "NOTE: The InformationSchema method does not return views or external tables, so those counts exclude projects collected that way." -ForegroundColor Yellow
+  if ($SizeExternalTables) {
+    Write-Host "NOTE: The InformationSchema method does not return views, so the view count excludes projects collected that way. External tables were found through the REST API." -ForegroundColor Yellow
+  } else {
+    Write-Host "NOTE: The InformationSchema method does not return views or external tables, so those counts exclude projects collected that way. Use -SizeExternalTables to include and size external tables." -ForegroundColor Yellow
+  }
 }
 if ($script:bqCollectionWarnings -gt 0) {
   Write-Host "WARNING: $($script:bqCollectionWarnings) BigQuery call(s) failed; the BigQuery totals above may be incomplete. See the warnings above." -foregroundcolor yellow
