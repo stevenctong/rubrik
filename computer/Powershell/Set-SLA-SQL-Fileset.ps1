@@ -59,7 +59,8 @@ DO_NOT_PROTECT.
 
 Inventory (-getSqlInventory, -getFilesetInventory; read-only, no -action, SLA or confirmation)
 - Lists every SQL host with its instances, or every host (under -hostRoot) with its filesets, each fileset's
-  template and paths, and every fileset template, with the current SLAs. A host list (-sqlHosts, -sqlCsvPath,
+  template and paths, and every fileset template, with the current SLAs and each host's RBS connection state
+  (the rbsState column, for example CONNECTED or DISCONNECTED, or unknown if RSC returned none). A host list (-sqlHosts, -sqlCsvPath,
   -filesetHosts, -filesetCsvPath) narrows it. The result is one timestamped CSV per workload and the script exits.
 - Use it with -action Apply -inventoryCsv <file>. Apply then takes host, cluster, template and object IDs, and the
   starting SLA state, from the CSV. It does not search RSC for hosts, templates or filesets, and it does not read
@@ -1980,18 +1981,23 @@ Function Get-AllSqlHostInstances {
     [Parameter(Mandatory=$false)]
     [string]$hostName = ''
   )
-  $query = 'query MssqlInventoryQuery($first: Int!, $after: String, $filter: [Filter!], $instanceFilter: [Filter!]) {
-    mssqlTopLevelDescendants(after: $after, first: $first, filter: $filter, sortBy: NAME, sortOrder: ASC, typeFilter: [MSSQL_HOST]) {
+  # RSC-P returns SQL hosts as PhysicalHost and RSC returns them as MssqlHost (typeFilter MSSQL_HOST), so the query
+  # is built for one host type at a time. PhysicalHost is tried first, then MSSQL_HOST, and the one that returns hosts
+  # is used for the rest of the run. The RBS connection status is on connectionStatus (PhysicalHost) or under
+  # physicalHostMetadata (MssqlHost).
+  $queryTemplate = 'query MssqlInventoryQuery($first: Int!, $after: String, $filter: [Filter!], $instanceFilter: [Filter!], $typeFilter: [HierarchyObjectTypeEnum!]) {
+    mssqlTopLevelDescendants(after: $after, first: $first, filter: $filter, sortBy: NAME, sortOrder: ASC, typeFilter: $typeFilter) {
       edges {
         node {
           id
           name
           objectType
-          ... on MssqlHost {
+          ... on __HOST_TYPE__ {
             cluster {
               id
               name
             }
+            __HOST_STATUS__
             instanceDescendantConnection: descendantConnection(filter: $instanceFilter, typeFilter: [MssqlInstance]) {
               edges {
                 node {
@@ -2018,36 +2024,55 @@ Function Get-AllSqlHostInstances {
       }
     }
   }'
-  $nodes = @()
-  $afterCursor = ''
-  do {
-    $filter = @(
-      @{ "field" = "IS_RELIC"; "texts" = @("false") },
-      @{ "field" = "IS_REPLICATED"; "texts" = @("false") }
-    )
-    if ($hostName) {
-      $filter = @(@{ "field" = "NAME"; "texts" = @($hostName) }) + $filter
-    }
-    if ($script:clusterFilterId) {
-      $filter += @{ "field" = "CLUSTER_ID"; "texts" = @($script:clusterFilterId) }
-    }
-    $variables = @{
-      "first" = 100
-      "filter" = $filter
-      "instanceFilter" = @(
-        @{ "field" = "IS_ARCHIVED"; "texts" = @("false") }
+  $hostTypes = @(
+    @{ typeFilter = 'PhysicalHost'; fragmentType = 'PhysicalHost'; status = "connectionStatus {`n              connectivity`n            }" },
+    @{ typeFilter = 'MSSQL_HOST'; fragmentType = 'MssqlHost'; status = "physicalHostMetadata {`n              connectionStatus {`n                connectivity`n              }`n            }" }
+  )
+  # Once a host type has returned hosts, only that type is used for the rest of the run
+  if ($script:sqlHostType) {
+    $hostTypes = @($hostTypes | Where-Object { $_.typeFilter -eq $script:sqlHostType })
+  }
+  foreach ($ht in $hostTypes) {
+    $query = $queryTemplate.Replace('__HOST_TYPE__', $ht.fragmentType).Replace('__HOST_STATUS__', $ht.status)
+    $nodes = @()
+    $afterCursor = ''
+    do {
+      $filter = @(
+        @{ "field" = "IS_RELIC"; "texts" = @("false") },
+        @{ "field" = "IS_REPLICATED"; "texts" = @("false") }
       )
+      if ($hostName) {
+        $filter = @(@{ "field" = "NAME"; "texts" = @($hostName) }) + $filter
+      }
+      if ($script:clusterFilterId) {
+        $filter += @{ "field" = "CLUSTER_ID"; "texts" = @($script:clusterFilterId) }
+      }
+      $variables = @{
+        "first" = 100
+        "filter" = $filter
+        "instanceFilter" = @(
+          @{ "field" = "IS_ARCHIVED"; "texts" = @("false") }
+        )
+        "typeFilter" = @($ht.typeFilter)
+      }
+      if ($afterCursor -ne '') {
+        $variables.after = $afterCursor
+      }
+      $result = (Invoke-Rsc -query $query -variables $variables).data.mssqlTopLevelDescendants
+      if ($result.edges) {
+        $nodes += $result.edges.node
+      }
+      $afterCursor = $result.pageInfo.endCursor
+    } while ($result.pageInfo.hasNextPage)
+    if ($nodes.Count -gt 0) {
+      if ($script:sqlHostType -ne $ht.typeFilter) {
+        $script:sqlHostType = $ht.typeFilter
+        Write-Host "SQL hosts are returned as $($ht.typeFilter)"
+      }
+      return $nodes
     }
-    if ($afterCursor -ne '') {
-      $variables.after = $afterCursor
-    }
-    $result = (Invoke-Rsc -query $query -variables $variables).data.mssqlTopLevelDescendants
-    if ($result.edges) {
-      $nodes += $result.edges.node
-    }
-    $afterCursor = $result.pageInfo.endCursor
-  } while ($result.pageInfo.hasNextPage)
-  return $nodes
+  }
+  return @()
 }  ### Function Get-AllSqlHostInstances
 
 
@@ -2068,6 +2093,9 @@ Function Get-AllPhysicalHostFilesets {
           cluster {
             id
             name
+          }
+          connectionStatus {
+            connectivity
           }
           physicalChildConnection(typeFilter: [LinuxFileset, WindowsFileset], filter: $childFilter) {
             edges {
@@ -2284,9 +2312,13 @@ if ($action -eq 'Inventory') {
       if ($hn.instanceDescendantConnection.edges) {
         $kids = @($hn.instanceDescendantConnection.edges.node)
       }
+      # RBS connection status: on the host (PhysicalHost) or under physicalHostMetadata (MssqlHost)
+      $rbsState = $hn.connectionStatus.connectivity
+      if (-not $rbsState) { $rbsState = $hn.physicalHostMetadata.connectionStatus.connectivity }
+      if (-not $rbsState) { $rbsState = 'unknown' }
       $base = [ordered]@{
         inventoryVersion = 1; workload = 'SQL'; collectedAt = $collectedAt
-        host = $hn.name; hostId = $hn.id; clusterName = $hn.cluster.name; clusterId = $hn.cluster.id
+        host = $hn.name; hostId = $hn.id; clusterName = $hn.cluster.name; clusterId = $hn.cluster.id; rbsState = $rbsState
       }
       if ($kids.Count -eq 0) {
         $inventoryRows += [pscustomobject]($base + [ordered]@{ rowType = 'Host'; objectName = ''; objectId = ''; objectType = ''; slaAssignment = ''; effectiveSla = ''; effectiveSlaId = ''; pendingSla = ''; pendingSlaId = ''; templateId = ''; templateName = ''; includes = ''; excludes = ''; exceptions = '' })
@@ -2324,7 +2356,7 @@ if ($action -eq 'Inventory') {
     foreach ($t in $templateNodes) {
       $inventoryRows += [pscustomobject][ordered]@{
         inventoryVersion = 1; workload = 'Fileset'; collectedAt = $collectedAt; rowType = 'Template'
-        host = ''; hostId = ''; clusterName = $t.cluster.name; clusterId = $t.cluster.id
+        host = ''; hostId = ''; clusterName = $t.cluster.name; clusterId = $t.cluster.id; rbsState = ''
         objectName = ''; objectId = ''; objectType = 'FilesetTemplate'; slaAssignment = ''; effectiveSla = ''; effectiveSlaId = ''; pendingSla = ''; pendingSlaId = ''
         templateId = $t.id; templateName = $t.name
         includes = (Join-Cell $t.includes); excludes = (Join-Cell $t.excludes); exceptions = (Join-Cell $t.exceptions)
@@ -2335,16 +2367,18 @@ if ($action -eq 'Inventory') {
       if ($hn.physicalChildConnection.edges) {
         $kids = @($hn.physicalChildConnection.edges.node)
       }
+      $rbsState = $hn.connectionStatus.connectivity
+      if (-not $rbsState) { $rbsState = 'unknown' }
       $inventoryRows += [pscustomobject][ordered]@{
         inventoryVersion = 1; workload = 'Fileset'; collectedAt = $collectedAt; rowType = 'Host'
-        host = $hn.name; hostId = $hn.id; clusterName = $hn.cluster.name; clusterId = $hn.cluster.id
+        host = $hn.name; hostId = $hn.id; clusterName = $hn.cluster.name; clusterId = $hn.cluster.id; rbsState = $rbsState
         objectName = ''; objectId = ''; objectType = ''; slaAssignment = ''; effectiveSla = ''; effectiveSlaId = ''; pendingSla = ''; pendingSlaId = ''
         templateId = ''; templateName = ''; includes = ''; excludes = ''; exceptions = ''
       }
       foreach ($k in $kids) {
         $inventoryRows += [pscustomobject][ordered]@{
           inventoryVersion = 1; workload = 'Fileset'; collectedAt = $collectedAt; rowType = 'Fileset'
-          host = $hn.name; hostId = $hn.id; clusterName = $hn.cluster.name; clusterId = $hn.cluster.id
+          host = $hn.name; hostId = $hn.id; clusterName = $hn.cluster.name; clusterId = $hn.cluster.id; rbsState = $rbsState
           objectName = $k.name; objectId = $k.id; objectType = $k.objectType
           slaAssignment = $k.slaAssignment; effectiveSla = $k.effectiveSlaDomain.name; effectiveSlaId = $k.effectiveSlaDomain.id
           pendingSla = $k.pendingSla.name; pendingSlaId = $k.pendingSla.id
