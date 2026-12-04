@@ -9,7 +9,7 @@ with --cdm-api. Each deletion step can also be run on its own.
 Author: Steven Tong
 GitHub: stevenctong
 Date: 11/30/26
-Updated: 12/1/26 (RSC default for hosts, --cdm-api, Windows and Linux)
+Updated: 12/4/26 (RSC default for hosts, --cdm-api, Windows and Linux, timestamps and elapsed times, 504 handling)
 
 Requires Python 3.9+ and the 'requests' package.
 
@@ -62,6 +62,13 @@ How a deletion run (3) works
    Afterward the host list is read again (the RSC inventory, or the CDM host list with --cdm-api) to confirm each host is gone.
    The reply of the delete call is not trusted.
 7. Writes the status CSV and prints a summary. The exit code is 1 when anything was skipped, failed, or is still present.
+
+Every console line starts with the time it was printed ([HH:MM:SS]; the run start line has the date), each delete call prints how
+long it took, each step and read prints its elapsed time, and the run ends with the total run time.
+
+A gateway timeout from RSC or the cluster (HTTP 502, 503 or 504, or a GraphQL error with one of those codes, which RSC sends after
+about 300 seconds) is not a failure: the request was sent and may still finish. Those fileset or host deletes are marked
+"Delete not confirmed", and the fresh read afterward shows what really happened. Rerun the same command to retry what is left.
 
 Only the filesets and hosts in the CSV are changed. A fileset or host that is no longer in RSC is reported as already gone.
 Fileset deletion is asynchronous in RSC. Right after the call the filesets may still be listed, so their hosts are skipped. Wait
@@ -200,7 +207,12 @@ class Stop(Exception):
 
 
 class Unconfirmed(RuntimeError):
-    """The call may or may not have been done: no answer in time, or a gateway timeout (HTTP 502, 503, 504)."""
+    """The call may or may not have been done: no answer in time, or a gateway timeout (HTTP 502, 503 or 504, or a GraphQL error
+    whose code is one of them). The request was sent, so the work may still be running or may have finished: the result is not
+    known, which is not a failure."""
+
+
+GATEWAY_CODES = (502, 503, 504)
 
 
 class Ctx(object):
@@ -218,9 +230,14 @@ class Ctx(object):
         self.timeout = args.timeout_sec if args.timeout_sec is not None else DEFAULT_CALL_TIMEOUT
         self.out_time = datetime.now().strftime('%Y-%m-%d_%H%M%S')
         self.status_path = None
+        self.start = time.monotonic()   # for the total run time
 
 
 def say(text='', color=None):
+    """Print a line that starts with the time of day, so the log shows when everything happened and how long it took. A blank
+    line stays blank."""
+    if text != '':
+        text = '[%s] %s' % (datetime.now().strftime('%H:%M:%S'), text)
     if color and sys.stdout.isatty():
         print('\033[%sm%s\033[0m' % (COLORS[color], text))
     else:
@@ -278,7 +295,11 @@ def format_duration(seconds):
 
 
 def took(start):
-    return ' (took %ds)' % round(time.monotonic() - start)
+    """' (took 12s)' for the time since start, with minutes and seconds added from one minute on: ' (took 300s, 5m 0s)'."""
+    secs = round(time.monotonic() - start)
+    if secs >= 60:
+        return ' (took %ds, %dm %ds)' % (secs, secs // 60, secs % 60)
+    return ' (took %ds)' % secs
 
 
 def pause_before_batch(ctx, number, total, label):
@@ -359,12 +380,17 @@ def invoke_rsc(ctx, query, variables=None, read_timeout=300):
         raise Unconfirmed('no answer from RSC within %ds' % read_timeout)
     except requests.exceptions.RequestException as exc:
         raise RuntimeError('RSC request failed: %s' % exc)
-    if resp.status_code in (502, 503, 504):
+    if resp.status_code in GATEWAY_CODES:
         raise Unconfirmed('RSC returned HTTP %d: %s' % (resp.status_code, resp.text[:300]))
     if resp.status_code >= 400:
         raise RuntimeError('RSC returned HTTP %d: %s' % (resp.status_code, resp.text[:500]))
     body = resp.json()
     if body.get('errors'):
+        # RSC can answer HTTP 200 with its own gateway timeout inside the errors (for example after 300 seconds). The work may
+        # still be running on RSC, so that is not a failure either.
+        gateway = [c for c in (dig(e, 'extensions', 'code') for e in body['errors'] if isinstance(e, dict)) if c in GATEWAY_CODES]
+        if gateway:
+            raise Unconfirmed('RSC answered with a gateway timeout (code %s): %s' % (gateway[0], json.dumps(body['errors'], separators=(',', ':'))))
         raise RuntimeError(json.dumps(body['errors'], separators=(',', ':')))
     return body.get('data') or {}
 
@@ -541,7 +567,7 @@ def cdm_call(ctx, method, path, params=None, body=None, read_timeout=300):
         raise Unconfirmed('no answer from the CDM cluster within %ds' % read_timeout)
     except requests.exceptions.RequestException as exc:
         raise RuntimeError('CDM request failed: %s' % exc)
-    if resp.status_code in (502, 503, 504):
+    if resp.status_code in GATEWAY_CODES:
         raise Unconfirmed('CDM returned HTTP %d: %s' % (resp.status_code, resp.text[:300]))
     if resp.status_code >= 400:
         raise RuntimeError('CDM returned HTTP %d: %s' % (resp.status_code, resp.text[:500]))
@@ -608,7 +634,9 @@ def run_inventory(ctx):
         say('--cluster-name is only used when deleting. The inventory covers every cluster.', 'yellow')
     scope = os_scope(args)
     say('Reading the %s host and fileset inventory from RSC (all clusters)...' % scope)
+    read_start = time.monotonic()
     hosts = read_inventory(ctx)
+    say('Inventory read%s' % took(read_start))
     total_filesets = sum(len(h['filesets']) for h in hosts)
     for _, label in host_roots(args):
         say('  %s: %d host(s), %d fileset(s)' % (label, sum(1 for h in hosts if h['os'] == label),
@@ -855,7 +883,8 @@ def delete_filesets(ctx, rows):
             else:
                 status, detail, color = 'Delete failed', 'bulkDeleteFileset did not return success', 'red'
         except Unconfirmed as exc:
-            status, detail, color = 'Delete not confirmed', '%s. RSC may still delete them, check the final state.' % exc, 'yellow'
+            status, detail, color = 'Delete not confirmed', ('The request was sent but the result is not known: %s. RSC may still delete them, '
+                                                             'check the final state (finalFileset) and rerun to retry what is left.' % exc), 'yellow'
         except RuntimeError as exc:
             status, detail, color = 'Delete failed', str(exc), 'red'
         for r in batch:
@@ -875,7 +904,9 @@ def reread_after_filesets(ctx, rows):
     start = time.monotonic()
     while True:
         say('Reading the inventory again from RSC...')
+        read_start = time.monotonic()
         hosts = read_inventory(ctx)
+        say('Inventory read%s' % took(read_start))
         present = submitted & set(ikey(f['id']) for h in hosts for f in h['filesets'])
         if not present:
             if submitted:
@@ -930,7 +961,8 @@ def delete_hosts(ctx, plan, rows):
                 cdm_call(ctx, 'POST', '/v1/host/bulk-delete', body=[p['deleteId'] for p in batch], read_timeout=ctx.timeout)
             status, detail, color = 'Delete submitted', '%s accepted the request' % where, 'green'
         except Unconfirmed as exc:
-            status, detail, color = 'Delete not confirmed', '%s. It may still delete them, check the final state.' % exc, 'yellow'
+            status, detail, color = 'Delete not confirmed', ('The request was sent but the result is not known: %s. It may still delete them, '
+                                                             'check the final state (finalHost) and rerun to retry what is left.' % exc), 'yellow'
         except RuntimeError as exc:
             status, detail, color = 'Delete failed', str(exc), 'red'
         for p in batch:
@@ -942,11 +974,13 @@ def delete_hosts(ctx, plan, rows):
         apply_host_plan(rows, plan, True)
         write_status(ctx, rows)
     say('Reading the %s host list again to confirm...' % ('RSC' if rsc else 'CDM'))
+    read_start = time.monotonic()
     try:
         if rsc:
             present = set(ikey(h['hostId']) for h in read_inventory(ctx))
         else:
             present = set(ikey(h.get('id')) for h in read_cdm_hosts(ctx))
+        say('Host list read%s' % took(read_start))
     except RuntimeError as exc:
         say('Could not read the host list: %s. The hosts are marked as submitted but not confirmed.' % exc, 'yellow')
         return
@@ -1012,11 +1046,15 @@ def run_delete(ctx, do_fileset, do_host):
     if do_host and args.cdm_api:
         cdm_authenticate(ctx, cluster_id, cluster_name)
         say('Reading the hosts of the CDM cluster...')
+        read_start = time.monotonic()
         cdm_by_name = index_cdm_hosts(read_cdm_hosts(ctx))
+        say('CDM host list read%s' % took(read_start))
 
     scope = os_scope(args)
     say('Reading the %s host and fileset inventory from RSC (all clusters)...' % scope)
+    read_start = time.monotonic()
     hosts = read_inventory(ctx)
+    say('Inventory read%s' % took(read_start))
     inv_by_id = {ikey(h['hostId']): h for h in hosts}
     fs_index = {ikey(f['id']): h for h in hosts for f in h['filesets']}
     say('RSC has %d %s host(s) with %d fileset(s).' % (len(hosts), scope, len(fs_index)))
@@ -1044,7 +1082,9 @@ def run_delete(ctx, do_fileset, do_host):
 
     try:
         if do_fileset:
+            step_start = time.monotonic()
             delete_filesets(ctx, rows)
+            say('Fileset deletion step finished%s' % took(step_start), 'cyan')
             if any(r['filesetStatus'] in ('Delete submitted', 'Delete not confirmed') for r in rows):
                 hosts = reread_after_filesets(ctx, rows)
                 refresh_filesets(rows, hosts)
@@ -1054,7 +1094,9 @@ def run_delete(ctx, do_fileset, do_host):
             plan = plan_hosts(ctx, rows, inv_by_id, csv_fs_ids, cdm_by_name, cluster_id, pending_ok=False)
             apply_host_plan(rows, plan, True)
             write_status(ctx, rows)
+            step_start = time.monotonic()
             delete_hosts(ctx, plan, rows)
+            say('Host deletion step finished%s' % took(step_start), 'cyan')
             write_status(ctx, rows)
     except KeyboardInterrupt:
         for r in rows:
@@ -1067,6 +1109,7 @@ def run_delete(ctx, do_fileset, do_host):
         say('Interrupted. Anything marked Interrupted (not confirmed) was not sent. A call already sent may still complete, check RSC.', 'yellow')
         say('Status CSV: %s' % ctx.status_path, 'green')
         return 130
+    say('Total run time: %s' % format_duration(time.monotonic() - ctx.start), 'cyan')
     print_summary(ctx, rows, plan, do_fileset, do_host)
     return 1 if needs_attention(rows, plan, do_host) else 0
 
@@ -1166,6 +1209,7 @@ def run(ctx):
         say('--wait-for-filesets-sec is ignored with --do-only-delete-host, no filesets are deleted.', 'yellow')
 
     configure_tls(ctx)
+    say('Run started %s (every line below starts with the time it was printed)' % datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
     authenticate(ctx)
     if not args.csv_path:
         return run_inventory(ctx)

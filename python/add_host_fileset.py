@@ -11,7 +11,7 @@ refresh and the fileset creation are one call per host.
 Author: Steven Tong
 GitHub: stevenctong
 Date: 11/20/26
-Updated: 11/24/26
+Updated: 12/4/26 (a host on another cluster is registered here too, timestamps and elapsed times, 504 handling, batches of 5 every 30s)
 
 Requires Python 3.9+ and the 'requests' package.
 
@@ -39,8 +39,11 @@ How it works
                       certificate updated (bulkUpdateHost), and then gets the fileset.
      On the cluster   already registered to --cluster-name. It is not registered again. If it has no fileset from
                       the template it gets one, and if it already has one it is skipped.
-     Different cluster  registered only to another cluster. It is reported and nothing is done for it, so a host is
-                      never registered to two clusters by mistake. (Not detected with --cdm-api, see below.)
+     Different cluster  registered only to another cluster. It is registered to --cluster-name as well (a host can be
+                      registered to more than one cluster), then gets its certificate updated and the fileset, like a host
+                      that is not registered anywhere. The plan lists these hosts separately. In a --do-only-update-rbs or
+                      --do-only-create-fileset run it is flagged instead, since it is not on --cluster-name. (Not detected
+                      with --cdm-api, see below.)
      Ambiguous        more than one host on --cluster-name has that name. It is reported and skipped.
 5. Shows the plan, with the lists highlighted, and asks you to confirm with y or yes in any case (--dry-run shows the
    plan only, --skip-confirm skips the prompt).
@@ -103,29 +106,38 @@ No SLA is assigned, so the new filesets are unprotected. Assign one afterwards, 
 
 IMPORTANT: This registers real hosts, updates certificates and creates filesets. Run with --dry-run first to see the lists.
 
-What a full run prints (two new hosts, one call per step, then the final check):
+What a full run prints (two new hosts, one call per step, then the final check). Every line starts with the time it was
+printed, [HH:MM:SS], left off below to keep the example short:
   Plan
     Cluster:                  gp1-alpha
     Steps:                    register hosts -> update certificate -> create fileset
     Fileset template:         Windows File Share
     Hosts listed:             2
-    Hosts to register:        2 (in 1 call(s) of up to 10)
+    Pause between batches:    30s before each batch after the first in a step (--batch-delay-sec)
+    Hosts to register:        2 (in 1 call(s) of up to 5), asynchronous: submitted and registered in the background
     Certificates to update:   2 (2 newly registered, 0 already on the cluster that are not CONNECTED), in 1 call(s) ...
-    Filesets to create:       2 (2 on new hosts, 0 on hosts already on the cluster), in 1 call(s) of up to 10
+    Filesets to create:       2 (2 on new hosts, 0 on hosts already on the cluster), in 1 call(s) of up to 5
     Already have the fileset: 0
-    On a different cluster:   0 (not touched)
-    NOT REGISTERED, will be added to gp1-alpha and given the fileset (2):
+    Also on another cluster:  0 (will still be registered to gp1-alpha)
+    NOT ON gp1-alpha, will be registered to it and given the fileset (2):
       gp1-fs-01.rubrikdemo.com, gp1-fs-02.rubrikdemo.com
   Continue? Type y or yes (any case) to make these changes: y
   Registering 2 host(s) to gp1-alpha
     Submitting RSC async registration batch 1/1: hosts 1-2 of 2 (2 host(s)). Waiting up to 1800s (30 minutes) for the API reply.
     Last registration batch. Host status is checked in the final inventory, not between batches.
     Register call 1/1 (async): 2 host(s) sent, RSC listed 2 (took 2s)
+  Registration step finished (took 2s)
   Updating the certificate of 2 host(s)
-    Certificate call 1/1: 2 host(s) sent, RSC listed 2
+    Submitting certificate update call 1/1: hosts 1-2 of 2 (2 host(s)). Waiting up to 900s (15 minutes) for the API reply.
+    Certificate call 1/1: 2 host(s) sent, RSC listed 2 (took 3s)
+  Certificate step finished (took 3s)
   Creating the fileset on 2 host(s)
-    Fileset call 1/1: 2 host(s) sent, RSC returned 2 fileset id(s)
+    Submitting fileset call 1/1: hosts 1-2 of 2 (2 host(s)). Waiting up to 900s (15 minutes) for the API reply.
+    Fileset call 1/1: 2 host(s) sent, RSC returned 2 fileset id(s) (took 4s)
+  Fileset step finished (took 4s)
   Final check: reading a fresh inventory (a snapshot, ...)
+  Final check: inventory read (took 6s)
+  Total run time: 22 seconds
   Host add:           Added 2
   Certificate update: Update requested 2
   Fileset:            Created 2
@@ -133,6 +145,11 @@ What a full run prints (two new hosts, one call per step, then the final check):
   Final state (from a fresh inventory): finalHostState Registered on gp1-alpha 2, finalRbsState CONNECTED 2,
   finalFileset Has fileset 2
   (each of those is a small count table, shown here on one line)
+
+When RSC answers a call with its own gateway timeout (after about 300 seconds), the line reads, for example:
+  Fileset call 3/21 NOT CONFIRMED for 5 host(s): the server answered with a gateway timeout (code 504), so the result is not known.
+  RSC may still create it, see the final check below. (took 300s, 5m 0s)
+The hosts are marked Create not confirmed (timed out), not failed, and the final check shows which ones got the fileset.
 
 What a --cdm-api run prints (the same two new hosts; the node address was read from RSC for --cluster-name):
   Connected to RSC: https://gp1-rscp.rubrikdemo.com
@@ -153,14 +170,14 @@ Status CSV (one new file per run): <prefix>host_fileset_status-<timestamp>.csv, 
 anything is sent (so a dry run shows what WOULD be done), rewritten after the registration step, and rewritten at the
 end. If the run is interrupted (Ctrl+C) the file is finalized first, and anything not confirmed says so.
   host             the host as you listed it
-  cluster          the cluster the host is on (or will be added to). For a host on a different cluster, that cluster
+  cluster          the cluster the host is on (or will be added to)
   hostStatus       Not registered, On cluster, Different cluster, or Ambiguous on cluster
   rbsState         RBS connection state from the inventory read at the start (CONNECTED, DISCONNECTED ...), blank for
                    a host that was not registered yet. The state after the run is finalRbsState
   hostAddStatus    Already added, To be added, Added, Add submitted (not yet confirmed: the registration was accepted and runs in the background), Add
                    failed, Add not confirmed, Add not confirmed (timed out: RSC
                    did not answer in time and may still have registered the host, see finalHostState), Cancelled (not sent), Interrupted
-                   (not confirmed), or Not added (different cluster / more than one host with this name / this run does
+                   (not confirmed), or Not added (more than one host with this name / this run does
                    not register hosts, which is a host that is not registered in a --do-only-update-rbs or
                    --do-only-create-fileset run)
   certUpdateStatus To be updated, Update requested, Update failed, Update not confirmed, Update not confirmed (timed out),
@@ -169,24 +186,26 @@ end. If the run is interrupted (Ctrl+C) the file is finalized first, and anythin
                      Not updated (host add failed / not confirmed)   the host was not registered, so nothing was sent
                      Not updated (CONNECTED)                          already on the cluster and connected
                      Not updated (state unknown)                      already on the cluster, RSC returned no state
-                   or n/a (not part of this run), or n/a for a host on a different cluster.
+                   or n/a (not part of this run).
                    Update requested means RSC accepted the call and listed the host. The host replaces its certificate
                    afterwards, so its RBS state may take a while to show CONNECTED.
   filesetStatus    Already has fileset, To be created, Created, Create failed, Create not confirmed, Create not confirmed
                    (timed out), or Not created
-                   with the reason (host add failed, different cluster, ambiguous host)
+                   with the reason (host add failed, ambiguous host)
   filesetTemplate  the template name
   filesetId        the id of the fileset the host already had, or the one that was created
-  otherClusters    on an On cluster row, other clusters the same host name is also registered to
-  finalHostState   from the final inventory: Registered on <cluster>, Not found, On a different cluster, or blank when
-                   no final check was made
+  otherClusters    other clusters the same host name is also registered to (for a host being registered here too, the
+                   clusters it is already on)
+  finalHostState   from the final inventory: Registered on <cluster>, Not found, On a different cluster: <names> (it is
+                   registered only elsewhere, for example because its registration here failed or is still in the
+                   background), or blank when no final check was made
   finalRbsState    from the final inventory: the RBS state now, for example CONNECTED or DISCONNECTED
   finalFileset     from the final inventory: Has fileset, No fileset, or n/a when no template was used
   osType, hostId, clusterId, detail (the reason for a failure or a note)
 The source host CSV is not modified.
 
 Exit code: 0 when every step that was sent succeeded. 1 if any call failed, a host was not confirmed in the reply of RSC (or of
-the CDM cluster), or a listed host was not touched (registered to a different cluster, more than one host with that name, or,
+the CDM cluster), or a listed host was not touched (more than one host with that name, or,
 in a --do-only-update-rbs or --do-only-create-fileset run, not registered at all). The final
 inventory check never changes it, so a host that is still CONNECTING or DISCONNECTED is not an error. A dry run and a
 cancelled run exit 0, and Ctrl+C exits 130 after finalizing the status CSV. A single-step run (--do-only-...) follows
@@ -203,10 +222,17 @@ Things to know
   re-issuing one on a host that is CONNECTED (--force-rbs-update) is untested: try it on one host first, for example
   --hosts host01 --do-only-update-rbs --force-rbs-update --dry-run.
 - Bulk calls are sequential: the script waits for each API reply or timeout before starting the next batch, with no
-  host-status polling between batches. It waits --batch-delay-sec (60 seconds by default, 0 for none) before every batch
+  host-status polling between batches. It waits --batch-delay-sec (30 seconds by default, 0 for none) before every batch
   after the first within each step. The first batch of a step never waits, and a step with one batch never pauses.
   Registration prints the host-number range, total host count, reply timeout and next-batch delay before each call.
   Each call's result line also shows how long it took.
+- Every console line starts with the time it was printed ([HH:MM:SS], the run start line has the date). Each bulk call prints a
+  Submitting line with the hosts and the wait, then a result line with how long it took, each step prints how long it took,
+  and the run ends with the total run time.
+- A gateway timeout that RSC returns (HTTP 502, 503 or 504, or a GraphQL error with one of those codes, which RSC sends after about
+  300 seconds) is not a failure: the request was sent and RSC may still finish it. It is treated like our own timeout and marked
+  not confirmed (timed out). A fileset batch that RSC rejects with "already applied" fails as a whole: rerun, and hosts that have the
+  fileset are skipped.
 - How long each bulk call waits for RSC to answer: registration 1800 seconds (30 minutes), certificate update 900 (15
   minutes), fileset creation 900 (15 minutes). The plan shows them and the console repeats the one in use before each call.
   --timeout-sec <seconds> sets all three at once, and --register-host-timeout-sec, --update-rbs-timeout-sec and
@@ -278,11 +304,11 @@ Examples (add --dry-run to any of them to see the plan without sending anything)
   python3 add_host_fileset.py --rsc-service-account-json ./rscp_tong.json --host-csv-path ./winhosts.csv \\
     --cluster-name gp1-alpha --cdm-api --do-only-update-rbs --force-rbs-update
 
-  # No pause between batches (the default is 60 seconds), or a longer one for a struggling cluster
+  # No pause between batches (the default is 30 seconds), or a longer one for a struggling cluster
   python3 add_host_fileset.py --rsc-service-account-json ./rsc-sa.json --cluster-name cluster01 \\
     --host-csv-path ./hosts.csv --fileset-name Windows_Share --batch-delay-sec 0
   python3 add_host_fileset.py --rsc-service-account-json ./rsc-sa.json --cluster-name cluster01 \\
-    --host-csv-path ./hosts.csv --fileset-name Windows_Share --batch-size 10 --batch-delay-sec 180
+    --host-csv-path ./hosts.csv --fileset-name Windows_Share --batch-size 3 --batch-delay-sec 180
 
   # A slow cluster: wait up to 1 hour for RSC to answer each registration call
   python3 add_host_fileset.py --rsc-service-account-json ./rsc-sa.json --cluster-name cluster01 \\
@@ -290,7 +316,7 @@ Examples (add --dry-run to any of them to see the plan without sending anything)
 
   # Wait up to 20 minutes for every call, and send smaller batches so each call is shorter
   python3 add_host_fileset.py --rsc-service-account-json ./rsc-sa.json --cluster-name cluster01 \\
-    --host-csv-path ./hosts.csv --fileset-name Windows_Share --timeout-sec 1200 --batch-size 10
+    --host-csv-path ./hosts.csv --fileset-name Windows_Share --timeout-sec 1200 --batch-size 3
 
   # Only update the certificates, waiting up to 30 minutes for each call
   python3 add_host_fileset.py --rsc-service-account-json ./rsc-sa.json --cluster-name cluster01 \\
@@ -327,7 +353,8 @@ PLAN_LIST_LIMIT = 50
 IN_PROGRESS_STATES = ('CONNECTED', 'unknown', 'REFRESHING')   # a certificate update is not needed for these without --force-rbs-update
 DEFAULT_REGISTER_TIMEOUT = 1800   # seconds to wait for each bulkRegisterHostAsync call
 DEFAULT_CDM_PAUSE = 1             # seconds between the per-host CDM calls (refresh, fileset creation)
-DEFAULT_BATCH_DELAY = 60           # seconds to pause between the batches of one step
+DEFAULT_BATCH_DELAY = 30           # seconds to pause between the batches of one step
+DEFAULT_BATCH_SIZE = 5             # hosts per bulk call
 DEFAULT_CALL_TIMEOUT = 900        # seconds to wait for each bulkUpdateHost and bulkCreateFilesets call
 
 ### GRAPHQL ###
@@ -475,6 +502,18 @@ class Stop(Exception):
     """A run-stopping error with a message meant for the user."""
 
 
+class Unconfirmed(RuntimeError):
+    """The server answered with a gateway timeout (HTTP 502, 503 or 504, or a GraphQL error whose code is one of them). The
+    request was sent, so the work may still be running or may have finished: the result is not known, which is not a failure."""
+
+    def __init__(self, message, code=''):
+        RuntimeError.__init__(self, message)
+        self.code = code
+
+
+GATEWAY_CODES = (502, 503, 504)
+
+
 class Ctx(object):
     def __init__(self, args):
         self.args = args
@@ -487,9 +526,14 @@ class Ctx(object):
         self.cdm_base = None        # https://<cluster node>/api  when --cdm-api is used
         self.cdm_session = None     # CDM session id, deleted when the run ends
         self.cdm_address = None     # the CDM node the run is talking to
+        self.start = time.monotonic()   # for the total run time
 
 
 def say(text='', color=None):
+    """Print a line that starts with the time of day, so the log shows when everything happened and how long it took. A blank
+    line stays blank."""
+    if text != '':
+        text = '[%s] %s' % (datetime.now().strftime('%H:%M:%S'), text)
     if color and sys.stdout.isatty():
         print('\033[%sm%s\033[0m' % (COLORS[color], text))
     else:
@@ -646,10 +690,18 @@ def invoke_rsc(ctx, query, variables=None, read_timeout=300):
     for RSC to answer once the request is sent (300 unless a caller needs longer, as the host registration does)."""
     payload = {'query': query, 'variables': variables or {}}
     resp = ctx.session.post(ctx.endpoint, json=payload, headers=ctx.headers, timeout=(15, read_timeout), verify=ctx.verify)
+    if resp.status_code in GATEWAY_CODES:
+        raise Unconfirmed('RSC returned HTTP %d: %s' % (resp.status_code, resp.text[:300]), 'HTTP %d' % resp.status_code)
     if resp.status_code >= 400:
         raise RuntimeError('RSC returned HTTP %d: %s' % (resp.status_code, resp.text[:500]))
     body = resp.json()
     if body.get('errors'):
+        # RSC can answer HTTP 200 with its own gateway timeout inside the errors (for example after 300 seconds). The work may
+        # still be running on RSC, so that is not a failure either.
+        codes = [dig(e, 'extensions', 'code') for e in body['errors'] if isinstance(e, dict)]
+        gateway = [c for c in codes if c in GATEWAY_CODES]
+        if gateway:
+            raise Unconfirmed(json.dumps(body['errors'], separators=(',', ':')), 'code %s' % gateway[0])
         raise RuntimeError(json.dumps(body['errors'], separators=(',', ':')))
     return body.get('data') or {}
 
@@ -848,6 +900,8 @@ def cdm_call(ctx, method, path, params=None, body=None, read_timeout=300):
     word them as not confirmed."""
     resp = ctx.session.request(method, cdm_url(ctx, path), params=params, json=body, headers=ctx.headers,
                                timeout=(15, read_timeout), verify=ctx.verify)
+    if resp.status_code in GATEWAY_CODES:
+        raise Unconfirmed('CDM returned HTTP %d: %s' % (resp.status_code, resp.text[:300]), 'HTTP %d' % resp.status_code)
     if resp.status_code >= 400:
         raise RuntimeError('CDM returned HTTP %d: %s' % (resp.status_code, resp.text[:500]))
     if not resp.content:
@@ -974,15 +1028,16 @@ def cdm_register_hosts(ctx, rows, cluster_id):
                     r['filesetStatus'] = 'Not created (host add not confirmed)'
                     r['detail'] = 'The CDM cluster accepted the call but did not list this host in its reply (it listed %d host(s))' % len(items)
             say('  Register call %d/%d (CDM): %d host(s) sent, the cluster listed %d%s' % (number, len(calls), len(batch), len(items), took(started)))
-        except requests.exceptions.ReadTimeout:
+        except TIMEOUT_ERRORS as exc:
+            why = why_unconfirmed(exc, timeout)
             for r in batch:
                 r['hostAddStatus'] = 'Add not confirmed (timed out)'
                 r['certUpdateStatus'] = 'Not updated (host add not confirmed)'
                 r['filesetStatus'] = 'Not created (host add not confirmed)'
-                r['detail'] = ('The CDM cluster did not answer the registration within %ds. It may still have registered the host: check '
-                               'finalHostState or the cluster, and rerun to continue.' % timeout)
-            say('  Register call %d/%d TIMED OUT after %ds for %d host(s). The cluster may still register them.%s'
-                % (number, len(calls), timeout, len(batch), took(started)), 'yellow')
+                r['detail'] = ('The registration was sent to the CDM cluster but %s. It may still have registered the host: check '
+                               'finalHostState or the cluster, and rerun to continue.' % why)
+            say('  Register call %d/%d NOT CONFIRMED for %d host(s): %s. The cluster may still register them.%s'
+                % (number, len(calls), len(batch), why, took(started)), 'yellow')
         except Exception as exc:
             for r in batch:
                 r['hostAddStatus'] = 'Add failed'
@@ -1010,10 +1065,11 @@ def cdm_refresh_hosts(ctx, rows):
             r['certUpdateStatus'] = 'Update requested'
             state = cdm_status_to_state(reply.get('statusEnum') or reply.get('status'))
             say('  Refresh %d/%d %s: %s%s' % (number, total, r['host'], state if reply else 'accepted', took(started)))
-        except requests.exceptions.ReadTimeout:
+        except TIMEOUT_ERRORS as exc:
+            why = why_unconfirmed(exc, timeout)
             r['certUpdateStatus'] = 'Update not confirmed (timed out)'
-            add_detail(r, 'refresh: the CDM cluster did not answer within %ds. It may still apply it: check finalRbsState, and rerun later.' % timeout)
-            say('  Refresh %d/%d %s TIMED OUT after %ds%s' % (number, total, r['host'], timeout, took(started)), 'yellow')
+            add_detail(r, 'refresh: sent to the CDM cluster but %s. It may still apply it: check finalRbsState, and rerun later.' % why)
+            say('  Refresh %d/%d %s NOT CONFIRMED: %s%s' % (number, total, r['host'], why, took(started)), 'yellow')
         except Exception as exc:
             r['certUpdateStatus'] = 'Update failed'
             add_detail(r, 'refresh: %s' % exc)
@@ -1041,10 +1097,11 @@ def cdm_create_filesets(ctx, rows, template_id):
                 r['filesetStatus'] = 'Create not confirmed'
                 r['detail'] = 'The CDM cluster accepted the call but returned no fileset id: check the cluster, the final check shows if it exists.'
             say('  Fileset %d/%d %s: %s%s' % (number, total, r['host'], r['filesetId'] or 'no id returned', took(started)))
-        except requests.exceptions.ReadTimeout:
+        except TIMEOUT_ERRORS as exc:
+            why = why_unconfirmed(exc, timeout)
             r['filesetStatus'] = 'Create not confirmed (timed out)'
-            r['detail'] = ('The CDM cluster did not answer within %ds. It may still create it: check finalFileset, and rerun later.' % timeout)
-            say('  Fileset %d/%d %s TIMED OUT after %ds%s' % (number, total, r['host'], timeout, took(started)), 'yellow')
+            r['detail'] = ('The fileset creation was sent to the CDM cluster but %s. It may still create it: check finalFileset, and rerun later.' % why)
+            say('  Fileset %d/%d %s NOT CONFIRMED: %s%s' % (number, total, r['host'], why, took(started)), 'yellow')
         except Exception as exc:
             r['filesetStatus'] = 'Create failed'
             r['detail'] = str(exc)
@@ -1059,7 +1116,8 @@ def state_of(host):
 
 
 def classify_hosts(inventory, names, cluster_id, cluster_name, template_id, template_name, steps, force=False):
-    """One row per listed host (one per cluster for a host that is only on other clusters). Returns
+    """One row per listed host. A host that is not on the cluster is registered to it, whether it is registered nowhere or
+    only to other clusters (groups new and new_other). Returns
     (rows, groups) where groups maps a list name to its rows. steps is the set of steps this run does (any of
     'register', 'cert', 'fileset'), which decides what each host's status says it is waiting for. A host already on the
     cluster gets a certificate update when its RBS state is something other than CONNECTED or unknown (for example
@@ -1069,7 +1127,7 @@ def classify_hosts(inventory, names, cluster_id, cluster_name, template_id, temp
     for host in inventory:
         by_name.setdefault(ikey(host.get('name')), []).append(host)
 
-    groups = {'new': [], 'needs_fileset': [], 'has_fileset': [], 'other': [], 'ambiguous': [], 'not_registered': [],
+    groups = {'new': [], 'new_other': [], 'needs_fileset': [], 'has_fileset': [], 'ambiguous': [], 'not_registered': [],
               'cert_existing': [], 'nothing': []}
     rows = []
 
@@ -1094,16 +1152,32 @@ def classify_hosts(inventory, names, cluster_id, cluster_name, template_id, temp
         here = [h for h in matches if ieq(dig(h, 'cluster', 'id'), cluster_id)]
         other = [h for h in matches if not ieq(dig(h, 'cluster', 'id'), cluster_id)]
         other_names = ', '.join(unique_ordered(str(dig(h, 'cluster', 'name')) for h in other))
-        if not matches:
+        if not here:
+            # Not on this cluster: not registered anywhere, or registered only to other clusters. Either way it is registered to
+            # this cluster, since a host can be registered to more than one cluster.
+            on_other = bool(other)
             if do_register:
-                r = row(name, None, 'Not registered', 'To be added', 'To be created', cert='To be updated',
-                        detail='Not in the inventory on any cluster, will be registered to %s' % cluster_name)
+                if on_other:
+                    note = 'Registered to %s, not on %s. Will ALSO be registered to %s.' % (other_names, cluster_name, cluster_name)
+                else:
+                    note = 'Not in the inventory on any cluster, will be registered to %s' % cluster_name
+                r = row(name, None, 'Different cluster' if on_other else 'Not registered', 'To be added', 'To be created',
+                        other=other_names, cert='To be updated', detail=note)
                 groups['new'].append(r)
+                if on_other:
+                    groups['new_other'].append(r)
             else:
-                r = row(name, None, 'Not registered', 'Not added (this run does not register hosts)',
+                if on_other:
+                    note = ('Registered to %s but not on %s, so this step cannot be done for it here. Register it to %s first: run with '
+                            '--do-only-register-host, or without any --do-only flag.' % (other_names, cluster_name, cluster_name))
+                else:
+                    note = ('Not registered on any cluster, so this step cannot be done for it. Register it first: run with '
+                            '--do-only-register-host, or without any --do-only flag.')
+                r = row(name, None, 'Different cluster' if on_other else 'Not registered',
+                        'Not added (this run does not register hosts)',
                         'Not created (host is not registered)' if do_fileset else 'n/a (not part of this run)',
-                        cert='Not updated (host is not registered)' if do_cert else 'n/a (not part of this run)',
-                        detail='Not registered on any cluster, so this step cannot be done for it. Register it first: run with --do-only-register-host, or without any --do-only flag.')
+                        other=other_names, cert='Not updated (host is not registered)' if do_cert else 'n/a (not part of this run)',
+                        detail=note)
                 groups['not_registered'].append(r)
             rows.append(r)
         elif len(here) > 1:
@@ -1144,13 +1218,6 @@ def classify_hosts(inventory, names, cluster_id, cluster_name, template_id, temp
                 groups['has_fileset' if existing else 'needs_fileset'].append(r)
             elif cert != 'To be updated':
                 groups['nothing'].append(r)
-        else:
-            for h in other:
-                r = row(name, h, 'Different cluster', 'Not added (registered to a different cluster)',
-                        'Not created (different cluster)',
-                        detail='Registered to %s, not on %s. Not changed.' % (dig(h, 'cluster', 'name'), cluster_name))
-                rows.append(r)
-            groups['other'].append(rows[-1])
     return rows, groups
 
 
@@ -1225,8 +1292,10 @@ def final_check(ctx, rows, cluster_id, cluster_name, template_id):
     say('')
     say('Final check: reading a fresh inventory%s (a snapshot, a host that was just registered or updated may not show CONNECTED yet, rerun later to see it settled)'
         % (' from the CDM cluster' if ctx.args.cdm_api else ''), 'cyan')
+    check_start = time.monotonic()
     try:
         inventory = cdm_inventory(ctx, template_id) if ctx.args.cdm_api else get_inventory(ctx)
+        say('Final check: inventory read%s' % took(check_start))
     except Exception as exc:
         for r in rows:
             r['finalHostState'] = 'Final check failed'
@@ -1317,8 +1386,30 @@ def pause_before_batch(ctx, number, total, step):
 
 
 def took(start):
-    """' (took 12s)' for the time since start."""
-    return ' (took %ds)' % round(time.monotonic() - start)
+    """' (took 12s)' for the time since start, with minutes and seconds added from one minute on: ' (took 300s, 5m 0s)'."""
+    secs = round(time.monotonic() - start)
+    if secs >= 60:
+        return ' (took %ds, %dm %ds)' % (secs, secs // 60, secs % 60)
+    return ' (took %ds)' % secs
+
+
+TIMEOUT_ERRORS = (requests.exceptions.ReadTimeout, Unconfirmed)
+
+
+def why_unconfirmed(exc, timeout):
+    """The reason a call is not confirmed, in words: our own wait ran out, or the server answered with a gateway timeout."""
+    if isinstance(exc, Unconfirmed):
+        return 'the server answered with a gateway timeout (%s), so the result is not known' % (exc.code or 'timeout')
+    return 'no answer within %ds, so the result is not known' % timeout
+
+
+def announce_call(ctx, label, number, total, batch_len, total_items, timeout):
+    """One line before each bulk call: which hosts, how long we wait. The line has the time it was sent, and the result line
+    that follows has the time it came back and how long it took."""
+    size = ctx.args.batch_size
+    first = (number - 1) * size + 1
+    say('  Submitting %s call %d/%d: hosts %d-%d of %d (%d host(s)). Waiting up to %ds (%s) for the API reply.' % (
+        label, number, total, first, first + batch_len - 1, total_items, batch_len, timeout, format_duration(timeout)))
 
 
 def chunks(items, size):
@@ -1373,17 +1464,17 @@ def register_hosts(ctx, rows, cluster_id):
             say('  Register call %d/%d (async): %d host(s) sent, RSC listed %d%s%s' % (
                 number, len(calls), len(batch), len(items),
                 ', so the rest are submitted and will register in the background' if len(items) < len(batch) else '', took(started)))
-        except requests.exceptions.ReadTimeout:
-            # The request was sent and RSC did not answer in time. The hosts may well have been registered anyway.
+        except TIMEOUT_ERRORS as exc:
+            # The request was sent and RSC gave no result in time. The hosts may well have been registered anyway.
+            why = why_unconfirmed(exc, timeout)
             for r in batch:
                 r['hostAddStatus'] = 'Add not confirmed (timed out)'
                 r['certUpdateStatus'] = 'Not updated (host add not confirmed)'
                 r['filesetStatus'] = 'Not created (host add not confirmed)'
-                r['detail'] = ('RSC did not answer the registration within %ds. It may still have registered the host: check the '
-                               'final inventory (finalHostState) or RSC, and rerun to continue. Use --register-host-timeout-sec or --timeout-sec to wait longer.'
-                               % timeout)
-            say('  Register call %d/%d TIMED OUT after %ds for %d host(s). RSC may still register them, see the final check below.%s'
-                % (number, len(calls), timeout, len(batch), took(started)), 'yellow')
+                r['detail'] = ('The registration was sent but %s. It may still have registered the host: check the final inventory '
+                               '(finalHostState) or RSC, and rerun to continue. A smaller --batch-size makes each call shorter.' % why)
+            say('  Register call %d/%d NOT CONFIRMED for %d host(s): %s. RSC may still register them, see the final check below.%s'
+                % (number, len(calls), len(batch), why, took(started)), 'yellow')
         except Exception as exc:
             for r in batch:
                 r['hostAddStatus'] = 'Add failed'
@@ -1408,6 +1499,7 @@ def update_certs(ctx, rows):
         % (timeout, format_duration(timeout)))
     for number, batch in enumerate(calls, 1):
         started = pause_before_batch(ctx, number, len(calls), 'certificate update')
+        announce_call(ctx, 'certificate update', number, len(calls), len(batch), len(rows), timeout)
         variables = {'hostUpdateProperties': [
             {'hostId': r['hostId'], 'updateProperties': {'isUpdateCertAndAgentIdEnabled': True}} for r in batch]}
         try:
@@ -1420,14 +1512,15 @@ def update_certs(ctx, rows):
                     r['certUpdateStatus'] = 'Update not confirmed'
                     add_detail(r, 'certificate update: RSC accepted the call but did not list this host in its reply')
             say('  Certificate call %d/%d: %d host(s) sent, RSC listed %d%s' % (number, len(calls), len(batch), len(listed), took(started)))
-        except requests.exceptions.ReadTimeout:
-            # The request was sent and RSC did not answer in time. It may still be applying the update.
+        except TIMEOUT_ERRORS as exc:
+            # The request was sent and RSC gave no result in time. It may still be applying the update.
+            why = why_unconfirmed(exc, timeout)
             for r in batch:
                 r['certUpdateStatus'] = 'Update not confirmed (timed out)'
-                add_detail(r, 'certificate update: RSC did not answer within %ds. It may still apply it: check finalRbsState or RSC, '
-                              'and rerun later. Use --update-rbs-timeout-sec or --timeout-sec to wait longer, or a smaller --batch-size.' % timeout)
-            say('  Certificate call %d/%d TIMED OUT after %ds for %d host(s). RSC may still apply it, see the final check below.%s'
-                % (number, len(calls), timeout, len(batch), took(started)), 'yellow')
+                add_detail(r, 'certificate update: sent but %s. It may still apply it: check finalRbsState or RSC, '
+                              'and rerun later. A smaller --batch-size makes each call shorter.' % why)
+            say('  Certificate call %d/%d NOT CONFIRMED for %d host(s): %s. RSC may still apply it, see the final check below.%s'
+                % (number, len(calls), len(batch), why, took(started)), 'yellow')
         except Exception as exc:
             for r in batch:
                 r['certUpdateStatus'] = 'Update failed'
@@ -1444,6 +1537,7 @@ def create_filesets(ctx, rows, cluster_id, template_id):
         % (timeout, format_duration(timeout)))
     for number, batch in enumerate(calls, 1):
         started = pause_before_batch(ctx, number, len(calls), 'fileset')
+        announce_call(ctx, 'fileset', number, len(calls), len(batch), len(rows), timeout)
         definitions = [{
             'hostId': r['hostId'], 'templateId': template_id, 'isPassthrough': False,
             'enableSymlinkResolution': False, 'enableHardlinkSupport': False,
@@ -1461,19 +1555,26 @@ def create_filesets(ctx, rows, cluster_id, template_id):
                     r['filesetStatus'] = 'Create not confirmed'
                     r['detail'] = 'RSC returned %d fileset id(s) for %d host(s), so they cannot be matched to hosts' % (len(ids), len(batch))
             say('  Fileset call %d/%d: %d host(s) sent, RSC returned %d fileset id(s)%s' % (number, len(calls), len(batch), len(ids), took(started)))
-        except requests.exceptions.ReadTimeout:
-            # The request was sent and RSC did not answer in time. It may still create the filesets.
+        except TIMEOUT_ERRORS as exc:
+            # The request was sent and RSC gave no result in time. It may still create the filesets.
+            why = why_unconfirmed(exc, timeout)
             for r in batch:
                 r['filesetStatus'] = 'Create not confirmed (timed out)'
-                r['detail'] = ('RSC did not answer the fileset creation within %ds. It may still create it: check finalFileset or RSC, '
-                               'and rerun later. Use --create-fileset-timeout-sec or --timeout-sec to wait longer, or a smaller --batch-size.' % timeout)
-            say('  Fileset call %d/%d TIMED OUT after %ds for %d host(s). RSC may still create it, see the final check below.%s'
-                % (number, len(calls), timeout, len(batch), took(started)), 'yellow')
+                r['detail'] = ('The fileset creation was sent but %s. It may still create it: check finalFileset or RSC, '
+                               'and rerun later (hosts that have the fileset are then skipped). A smaller --batch-size makes each call shorter.' % why)
+            say('  Fileset call %d/%d NOT CONFIRMED for %d host(s): %s. RSC may still create it, see the final check below.%s'
+                % (number, len(calls), len(batch), why, took(started)), 'yellow')
         except Exception as exc:
+            hint = ''
+            if 'already applied' in str(exc):
+                hint = ('A host in this batch already has the fileset (often from an earlier call that was not confirmed but went through), '
+                        'so RSC rejected the whole batch and none of its hosts got one from this call. Rerun: hosts that have the fileset are then skipped.')
             for r in batch:
                 r['filesetStatus'] = 'Create failed'
-                r['detail'] = str(exc)
+                r['detail'] = ('%s %s' % (exc, hint)) if hint else str(exc)
             say('  Fileset call %d/%d FAILED for %d host(s)%s: %s' % (number, len(calls), len(batch), took(started), exc), 'red')
+            if hint:
+                say('    %s' % hint, 'red')
 
 
 ### ARGUMENTS ###
@@ -1491,7 +1592,7 @@ def print_usage_summary():
     say('  Not in the inventory: registered to --cluster-name, its certificate updated, then the fileset is created.')
     say('  Already on --cluster-name: not registered again. Its fileset is created only if it lacks it, and its certificate')
     say('  is updated only if its RBS state is not CONNECTED.')
-    say('  On a different cluster: reported, not touched. No SLA is assigned.')
+    say('  On a different cluster only: registered to --cluster-name as well, then handled like a new host. No SLA is assigned.')
     say('  Output: <prefix>host_fileset_status-<time>.csv, written every run (also on --dry-run).')
     say('  The steps run in this order: register hosts, update certificates, create the fileset. After the last change a fresh')
     say('  inventory is read (a snapshot, not a wait) and the status CSV gets each host final RBS state and whether it has the fileset.')
@@ -1517,14 +1618,14 @@ def build_parser():
         epilog='IMPORTANT: this registers real hosts, updates certificates and creates filesets. Run with --dry-run first.',
         allow_abbrev=False)
     parser.add_argument('--rsc-service-account-json', help='Path to the RSC Service Account JSON. Required. RSC reads client_id, client_secret and access_token_uri. With --cdm-api the same file logs in to the cluster node, using only client_id and client_secret.')
-    parser.add_argument('--cluster-name', '--clusterName', dest='cluster_name', help='Exact name of the cluster to work on. Hosts are registered to it, and certificates are updated and filesets created for hosts on it. A host registered only to another cluster is never changed (not detected with --cdm-api). Required, except with --cdm-api when --cdm-cluster-address is given.')
+    parser.add_argument('--cluster-name', '--clusterName', dest='cluster_name', help='Exact name of the cluster to work on. Hosts are registered to it, and certificates are updated and filesets created for hosts on it. A host registered only to another cluster is registered to this cluster as well (not detected with --cdm-api, which sees one cluster). Required, except with --cdm-api when --cdm-cluster-address is given.')
     parser.add_argument('--hosts', nargs='+', metavar='HOST', help='Host names (exact match, case-insensitive). Space or comma separated. The CSV wins if both are given.')
     parser.add_argument('--host-csv-path', help='Host CSV with a hostname, host, name or sqlhost column. It is not modified.')
     parser.add_argument('--fileset-name', help="Name of the existing fileset template on --cluster-name (exact match, case-insensitive). Put a name with a space in straight quotes, for example --fileset-name 'Windows File Share'. Never created or changed. Not needed with --do-only-register-host or --do-only-update-rbs.")
     parser.add_argument('--fileset-template-id', help='ID of the existing fileset template, instead of --fileset-name. With --cdm-api this must be the CDM id (FilesetTemplate:::<uuid>), not the RSC id.')
     parser.add_argument('--host-root', choices=['WINDOWS_HOST_ROOT', 'LINUX_HOST_ROOT'], default='WINDOWS_HOST_ROOT', help='Host type to read the inventory and the template for (with --cdm-api it selects Windows or Linux hosts). Default: WINDOWS_HOST_ROOT')
-    parser.add_argument('--batch-size', type=int, default=10, help='Hosts per bulk call, used for each of the three steps (with --cdm-api only for registration; the other two use one call per host). Calls run sequentially: wait for each API reply or timeout, then --batch-delay-sec before the next batch. Default: 10')
-    parser.add_argument('--batch-delay-sec', type=int, default=DEFAULT_BATCH_DELAY, help='Seconds to wait before each batch after the first, within each step (register, certificate update, fileset creation), so RSC can finish one call before the next arrives. Default: 60. Use 0 for no pause. The first batch of a step never waits, and a step with only one batch never pauses. With --cdm-api it only applies to the registration, since the other steps are one call per host (see --cdm-pause-sec).')
+    parser.add_argument('--batch-size', type=int, default=DEFAULT_BATCH_SIZE, help='Hosts per bulk call, used for each of the three steps (with --cdm-api only for registration; the other two use one call per host). Calls run sequentially: wait for each API reply or timeout, then --batch-delay-sec before the next batch. Default: 5')
+    parser.add_argument('--batch-delay-sec', type=int, default=DEFAULT_BATCH_DELAY, help='Seconds to wait before each batch after the first, within each step (register, certificate update, fileset creation), so RSC can finish one call before the next arrives. Default: 30. Use 0 for no pause. The first batch of a step never waits, and a step with only one batch never pauses. With --cdm-api it only applies to the registration, since the other steps are one call per host (see --cdm-pause-sec).')
     parser.add_argument('--timeout-sec', type=int, default=None, help='How many seconds to wait for RSC (or the CDM cluster with --cdm-api) to answer each call, for all three steps (register, update certificate, create fileset). The default is 1800 for the registration and 900 for the other two. A step flag below (--register-host-timeout-sec, --update-rbs-timeout-sec, --create-fileset-timeout-sec) overrides this for that step. A timeout does not mean the call failed, RSC may still do it, so check the final state and rerun.')
     parser.add_argument('--register-host-timeout-sec', type=int, default=None, help='How many seconds to wait for RSC to answer each host registration call (bulkRegisterHostAsync). Default: 1800 (30 minutes), or --timeout-sec if given. A timeout does not mean the registration failed, RSC may still register the hosts, so check the final inventory or the status CSV.')
     parser.add_argument('--update-rbs-timeout-sec', type=int, default=None, help='How many seconds to wait for RSC to answer each certificate update call (bulkUpdateHost). Default: 900 (15 minutes), or --timeout-sec if given. A timeout does not mean the update failed, RSC may still apply it.')
@@ -1533,8 +1634,8 @@ def build_parser():
     parser.add_argument('--do-only-register-host', dest='do_only_register', action='store_true', help='Only register the hosts that are not in RSC yet, then stop. No certificate update and no fileset, so no fileset template is needed. Cannot be combined with the other --do-only flags.')
     parser.add_argument('--do-only-update-rbs', dest='do_only_cert', action='store_true', help='Only update the certificate of the listed hosts that are already on --cluster-name and are not CONNECTED, then stop (add --force-rbs-update for all of them). No registration and no fileset, so no fileset template is needed. The inventory is read first, and a listed host that is not registered yet is flagged (exit code 1), not registered. Cannot be combined with the other --do-only flags.')
     parser.add_argument('--do-only-create-fileset', dest='do_only_fileset', action='store_true', help='Only create the fileset on the listed hosts that are already on --cluster-name and lack it, then stop. Nothing is registered. The inventory is read first, and a listed host that is not registered yet is flagged (exit code 1), not registered. Needs --fileset-name or --fileset-template-id. Cannot be combined with the other --do-only flags.')
-    parser.add_argument('--force-rbs-update', action='store_true', help='Send the certificate update to EVERY listed host on --cluster-name, CONNECTED or not, including hosts whose RBS state RSC did not return. Without it the update goes only to the hosts just registered and to listed hosts on the cluster whose state is not CONNECTED (a host in an unknown state is skipped). Applies to the full run and to --do-only-update-rbs, not to --do-only-register-host or --do-only-create-fileset. A host registered to a different cluster, or not registered, is never updated.')
-    parser.add_argument('--cdm-api', action='store_true', help='Use the CDM REST API of one cluster node instead of RSC for the whole run: read the Windows hosts and filesets, register hosts in bulk (POST /v1/host/bulk_background, asynchronous), refresh the certificate of hosts that are not Connected (PUT /v1/host/certificate/<id>, one host per call) and create the fileset (POST /v1/fileset, one host per call). The node is found from --cluster-name through RSC, or given with --cdm-cluster-address. Works with the full run and with every --do-only flag. The inventory covers only that cluster, so a host registered to a different cluster is not detected.')
+    parser.add_argument('--force-rbs-update', action='store_true', help='Send the certificate update to EVERY listed host on --cluster-name, CONNECTED or not, including hosts whose RBS state RSC did not return. Without it the update goes only to the hosts just registered and to listed hosts on the cluster whose state is not CONNECTED (a host in an unknown state is skipped). Applies to the full run and to --do-only-update-rbs, not to --do-only-register-host or --do-only-create-fileset. In --do-only-update-rbs a host that is not on --cluster-name is flagged, not updated.')
+    parser.add_argument('--cdm-api', action='store_true', help='Use the CDM REST API of one cluster node instead of RSC for the whole run: read the Windows hosts and filesets, register hosts in bulk (POST /v1/host/bulk_background, asynchronous), refresh the certificate of hosts that are not Connected (PUT /v1/host/certificate/<id>, one host per call) and create the fileset (POST /v1/fileset, one host per call). The node is found from --cluster-name through RSC, or given with --cdm-cluster-address. Works with the full run and with every --do-only flag. The inventory covers only that cluster, so a host registered only to a different cluster is not recognized as one (it is simply registered here).')
     parser.add_argument('--cdm-cluster-address', help='Optional, with --cdm-api: the IP address or host name of the CDM node to talk to (for example 172.24.37.14). Without it the node address is read from RSC for --cluster-name (the first node whose status is OK, then the others if the login fails), which needs the service account to be allowed in RSC. With it, RSC is not contacted at all and --cluster-name is not needed. Authentication to the node uses the same service account JSON (client_id and client_secret).')
     parser.add_argument('--cdm-pause-sec', type=int, default=DEFAULT_CDM_PAUSE, help='With --cdm-api, seconds to pause between the one-host-at-a-time calls (the certificate refresh and the fileset creation). Default: 1. Registration is one bulk call per batch and uses --batch-delay-sec instead.')
     parser.add_argument('--cdm-fileset-filter', default='', help='With --cdm-api, narrow the fileset list read from the cluster to filesets whose name matches this text (the CDM name filter). Default: no name filter, all live filesets are read and matched to the template by its id, so this is rarely needed, and it only speeds up a cluster with very many filesets.')
@@ -1612,6 +1713,7 @@ def run(ctx):
     ctx.out_path = '%shost_fileset_status-%s.csv' % (args.csv_output_prefix, datetime.now().strftime('%Y-%m-%d_%H%M%S'))
 
     configure_tls(ctx)
+    say('Run started %s (every line below starts with the time it was printed)' % datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
     if args.cdm_api:
         cdm_authenticate(ctx)
         try:
@@ -1640,14 +1742,15 @@ def run_after_login(ctx, names, only, do_register, do_cert, do_fileset, steps):
             template_id, template_name = get_template(ctx, cluster_id, cluster_name)
         say("Fileset template '%s' (%s)" % (template_name, template_id))
 
+    read_start = time.monotonic()
     if args.cdm_api:
         say('Reading the %s hosts and filesets of the CDM cluster (this cluster only)' % ('Windows' if args.host_root == 'WINDOWS_HOST_ROOT' else 'Linux'))
         inventory = cdm_inventory(ctx, template_id)
-        say('%d host(s) on the CDM cluster' % len(inventory))
+        say('%d host(s) on the CDM cluster%s' % (len(inventory), took(read_start)))
     else:
         say('Reading the host inventory for all clusters (host root %s)' % args.host_root)
         inventory = get_inventory(ctx)
-        say('%d host(s) on %d cluster(s)' % (len(inventory), len(unique_ordered(dig(h, 'cluster', 'id') for h in inventory))))
+        say('%d host(s) on %d cluster(s)%s' % (len(inventory), len(unique_ordered(dig(h, 'cluster', 'id') for h in inventory)), took(read_start)))
 
     rows, groups = classify_hosts(inventory, names, cluster_id, cluster_name, template_id, template_name, steps,
                                   args.force_rbs_update)
@@ -1696,10 +1799,11 @@ def run_after_login(ctx, names, only, do_register, do_cert, do_fileset, steps):
         say('  Not registered, skipped:  %d (this run does not register hosts)' % len(groups['not_registered']))
     if args.cdm_api:
         say('  Note:                     the CDM inventory covers only this cluster, so a host registered to another cluster is not detected.')
-    else:
-        say('  On a different cluster:   %d (not touched)' % len(groups['other']))
+    elif do_register:
+        say('  Also on another cluster:  %d (will still be registered to %s)' % (len(groups['new_other']), cluster_name))
     say('')
-    print_group('NOT REGISTERED, will be added to %s%s' % (cluster_name, ' and given the fileset' if do_fileset else ''), new_rows, 'yellow')
+    print_group('NOT ON %s, will be registered to it%s' % (cluster_name, ' and given the fileset' if do_fileset else ''), new_rows, 'yellow')
+    print_group('Of those, already registered to ANOTHER cluster (will ALSO be registered to %s)' % cluster_name, groups['new_other'], 'yellow')
     print_group('Already on %s, certificate will be updated%s' % (
         cluster_name, ' (--force-rbs-update, whatever their state)' if args.force_rbs_update else ' (not CONNECTED)'),
         groups['cert_existing'], 'yellow')
@@ -1709,10 +1813,9 @@ def run_after_login(ctx, names, only, do_register, do_cert, do_fileset, steps):
     print_group('Already on %s, nothing to do in this run%s' % (
         cluster_name, ' (CONNECTED, REFRESHING or unknown state, add --force-rbs-update to update them too)' if do_cert else ''),
         groups['nothing'], None)
-    print_group('NOT REGISTERED anywhere, FLAGGED and skipped (this run does not register hosts, exit code 1)', groups['not_registered'], 'red')
+    print_group('NOT ON %s, FLAGGED and skipped (this run does not register hosts, exit code 1)' % cluster_name, groups['not_registered'], 'red')
     if args.force_rbs_update and do_cert:
         say('--force-rbs-update: every listed host on %s, CONNECTED or not, WILL get the certificate update.' % cluster_name, 'yellow')
-    print_group('Registered to a DIFFERENT cluster, not touched', groups['other'], 'red')
     print_group('More than one host with this name on %s, skipped' % cluster_name, groups['ambiguous'], 'red')
     say('')
 
@@ -1748,29 +1851,35 @@ def run_after_login(ctx, names, only, do_register, do_cert, do_fileset, steps):
     try:
         if new_rows:
             say('Registering %d host(s) to %s' % (len(new_rows), cluster_name), 'cyan')
+            step_start = time.monotonic()
             if args.cdm_api:
                 cdm_register_hosts(ctx, new_rows, cluster_id)
             else:
                 register_hosts(ctx, new_rows, cluster_id)
+            say('Registration step finished%s' % took(step_start), 'cyan')
             write_output(ctx, rows)
         if do_cert:
             cert_ready = [r for r in cert_rows if r['certUpdateStatus'] == 'To be updated' and r['hostId']
                           and r['hostAddStatus'] in ('Added', 'Already added')]
             if cert_ready:
                 say('Updating the certificate of %d host(s)' % len(cert_ready), 'cyan')
+                step_start = time.monotonic()
                 if args.cdm_api:
                     cdm_refresh_hosts(ctx, cert_ready)
                 else:
                     update_certs(ctx, cert_ready)
+                say('Certificate step finished%s' % took(step_start), 'cyan')
                 write_output(ctx, rows)
         if do_fileset:
             ready = [r for r in fileset_rows if r['filesetStatus'] == 'To be created' and r['hostId']]
             if ready:
                 say('Creating the fileset on %d host(s)' % len(ready), 'cyan')
+                step_start = time.monotonic()
                 if args.cdm_api:
                     cdm_create_filesets(ctx, ready, template_id)
                 else:
                     create_filesets(ctx, ready, cluster_id, template_id)
+                say('Fileset step finished%s' % took(step_start), 'cyan')
                 write_output(ctx, rows)
     except KeyboardInterrupt:
         for r in rows:
@@ -1795,6 +1904,7 @@ def run_after_login(ctx, names, only, do_register, do_cert, do_fileset, steps):
                 write_output(ctx, rows)
         except KeyboardInterrupt:
             say('Final check interrupted, the status CSV has the results of the changes but no final state.', 'yellow')
+    say('Total run time: %s' % format_duration(time.monotonic() - ctx.start), 'cyan')
     print_summary(ctx, rows)
     print_final_summary(rows)
     return 1 if any(needs_attention(r) for r in rows) else 0
