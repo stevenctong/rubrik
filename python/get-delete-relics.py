@@ -8,6 +8,7 @@ status RELIC). Snapshots with no expiration date (FOREVER) never expire on their
 Author: Steven Tong
 GitHub: stevenctong
 Date: 12/4/26
+Updated: 12/7/26 (--cluster reads one cluster only, --forever-expiration includes UNKNOWN, UNKNOWN never deleted)
 
 Requires Python 3.9+ and the 'requests' package.
 
@@ -15,9 +16,11 @@ The flow has two kinds of run:
   1. No --csv-path: writes a CSV of every snapshot of every relic object on every CDM cluster (all object types: Windows and
      Linux filesets, NAS filesets, volume groups, SAP HANA and so on), with the source expiry date, and stops. Nothing is changed.
        python3 get-delete-relics.py --rsc-service-account-json ./rsc-sa.json
-     --forever-expiration writes only the snapshots that have no expiration date (FOREVER).
+     --forever-expiration writes only the snapshots with no expiration date (FOREVER) and those whose expiry is UNKNOWN.
        python3 get-delete-relics.py --rsc-service-account-json ./rsc-sa.json --forever-expiration
-     --cluster-name limits the run to one cluster.
+     --cluster limits the run to one cluster, by name or by id, so only that cluster is read:
+       python3 get-delete-relics.py --rsc-service-account-json ./rsc-sa.json --cluster sh1-az-westus2 --forever-expiration
+     --cluster <name or id> reads only that one cluster (--cluster-name is the same option).
   2. --csv-path <file>: deletes the snapshots listed in the CSV. Review the CSV first (delete the rows you want to keep), then run
      with --dry-run, then without it:
        python3 get-delete-relics.py --rsc-service-account-json ./rsc-sa.json --csv-path ./rubrik_relic_snapshots_forever-<time>.csv --dry-run
@@ -29,13 +32,15 @@ The inventory CSV has one row per snapshot, and one row for a relic that has no 
   objectStatus         RELIC
   snapshotId, snapshotDate   the snapshot to delete and when it was taken
   sourceExpiry         the expiration date of the snapshot on the source cluster, FOREVER when it has none (a null expiration
-                       time), or UNKNOWN when RSC did not return it (never treated as FOREVER)
+                       time), or UNKNOWN when RSC returned no retention for the copy on the cluster (for example a snapshot that
+                       now exists only as an archive or replica copy, see otherLocations). UNKNOWN is not FOREVER, and
+                       --forever-expiration includes both
   customRetention, onDemand   Yes or No
   retentionLock        NO_MODE, or the lock mode (GOVERNANCE, COMPLIANCE ...) at any location of the snapshot
   legalHold            Yes when the snapshot is on legal hold at any location
   pendingDeletion      Yes when a deletion of the snapshot is already pending
   deleteEligible, skipReason   No, with the reason, for a snapshot that is retention locked, on legal hold, already being
-                       deleted, or whose retention could not be read. Those rows are in the CSV but are never deleted
+                       deleted, or whose expiry is UNKNOWN. Those rows are in the CSV but are never deleted
   otherLocations       the archival and replica copies of the snapshot, with their expiry
 All of this is read from RSC. The snapshot ids are in the CSV so a deletion run can use them directly.
 
@@ -46,7 +51,7 @@ How a deletion run (--csv-path) works
      To be deleted    still listed under a relic, and not locked, not on legal hold and not already being deleted
      Already gone     the snapshot, or the whole relic, is no longer in RSC
      Skipped          the relic is no longer a relic (for example it was protected again), the object could not be read,
-                      or the snapshot is retention locked, on legal hold, already being deleted or has no retention info
+                      or the snapshot is retention locked, on legal hold, already being deleted or its expiry is UNKNOWN
 3. Shows the plan (how many snapshots are in the CSV, how many are still there, how many will be deleted, how many are skipped and
    why) and asks you to confirm with y or yes (--dry-run shows the plan only, --skip-confirm skips the prompt).
 4. Deletes the snapshots (deleteSnapshots, from the local copy on the cluster the relic is on), --batch-size snapshots per call,
@@ -70,6 +75,11 @@ Notes on what has and has not been run: the queries and the deleteSnapshots call
 a Windows relic, a Linux fileset and the cluster list). The reply of deleteSnapshots is empty (null), so it cannot show success:
 the read afterward does. FOREVER is how a null source expiration time is read, as you asked, and was not checked against a snapshot
 known to be kept forever.
+
+UNKNOWN: in a run over 4 clusters, 64 of 636 relic snapshots had no retention for the copy on the cluster. Every one of them had only
+an archive or replica copy (see otherLocations), so there is no local copy to delete and its expiry cannot be read from here. They
+are listed (and included by --forever-expiration, since their archive copy often has no expiry either) but marked deleteEligible No.
+Deleting a snapshot's archive or replica copy is not done by this script.
 
 Authentication uses an RSC Service Account JSON (client_id, client_secret, access_token_uri):
   RSC Settings -> Users -> Service Account -> create one with an appropriate role, download the JSON.
@@ -404,14 +414,21 @@ def paginate(ctx, query, base_variables, root_key):
 
 
 def read_clusters(ctx):
-    """The CDM clusters, as (id, name, status) dicts. --cluster-name keeps only the one with that exact name."""
+    """The CDM clusters, as (id, name, status) dicts. --cluster (also --cluster-name) keeps only the one with that exact name or
+    that cluster id, and the run then reads nothing from the other clusters."""
     nodes = paginate(ctx, Q_CLUSTERS, {'first': CLUSTER_PAGE_SIZE, 'filter': {'productFilters': [{'productType': 'CDM'}]}},
                      'allClusterConnection')
     clusters = [{'id': n['id'], 'name': n.get('name') or '', 'status': n.get('status') or ''} for n in nodes if n and n.get('id')]
     if ctx.args.cluster_name:
-        clusters = [c for c in clusters if ieq(c['name'], ctx.args.cluster_name)]
+        want = ctx.args.cluster_name.strip()
+        clusters_all = clusters
+        clusters = [c for c in clusters_all if ieq(c['name'], want) or ieq(c['id'], want)]
         if not clusters:
-            raise Stop('No CDM cluster found with the exact name: %s' % ctx.args.cluster_name)
+            names = ', '.join(sorted(c['name'] for c in clusters_all)[:PLAN_LIST_LIMIT])
+            raise Stop('No CDM cluster found with the exact name or id: %s. CDM clusters in RSC: %s' % (want, names or 'none'))
+        if len(clusters) > 1:
+            raise Stop('More than one CDM cluster matches %s. Use the cluster id.' % want)
+        say("Limited to cluster '%s' (%s): no other cluster is read." % (clusters[0]['name'], clusters[0]['id']))
     return clusters
 
 
@@ -513,7 +530,8 @@ def read_retention(ctx, snapshot_ids):
 
 
 def apply_retention(snaps, found):
-    """Merge the retention into the snapshots. A snapshot RSC returned no retention for stays UNKNOWN, which is never FOREVER."""
+    """Merge the retention into the snapshots. A snapshot RSC returned no retention for the local copy of stays UNKNOWN: it is not
+    FOREVER and it is not deletable, since there is no local copy whose expiry is known."""
     for s in snaps:
         r = found.get(ikey(s['id']))
         if r is None:
@@ -521,7 +539,7 @@ def apply_retention(snaps, found):
         s['expiry'] = r['expiry']
         s['hold'] = r['hold']
         s['other'] = r['other']
-        s['known'] = True
+        s['known'] = r['expiry'] != UNKNOWN
         if r['lock'] != 'NO_MODE' and s['lock'] == 'NO_MODE':
             s['lock'] = r['lock']
 
@@ -535,7 +553,7 @@ def eligibility(snap):
     if snap['hold']:
         return False, 'on legal hold'
     if not snap['known']:
-        return False, 'retention information not available'
+        return False, 'no retention information for the copy on the cluster (UNKNOWN expiry, see otherLocations)'
     return True, ''
 
 
@@ -593,21 +611,27 @@ def run_inventory(ctx):
                 rows.append(make_row(obj, s))
     snap_rows = [r for r in rows if r.get('snapshotId')]
     forever = [r for r in snap_rows if r['sourceExpiry'] == FOREVER]
+    unknown = [r for r in snap_rows if r['sourceExpiry'] == UNKNOWN]
     say('')
-    say('Relic objects: %d, snapshots: %d, with no expiration date (FOREVER): %d' % (len(objects_seen), len(snap_rows), len(forever)), 'cyan')
+    say('Relic objects: %d, snapshots: %d, with no expiration date (FOREVER): %d, expiry UNKNOWN: %d' % (
+        len(objects_seen), len(snap_rows), len(forever), len(unknown)), 'cyan')
     by_type = Counter(r['objectType'] for r in snap_rows)
     forever_by_type = Counter(r['objectType'] for r in forever)
+    unknown_by_type = Counter(r['objectType'] for r in unknown)
     for t, n in sorted(by_type.items(), key=lambda kv: (-kv[1], kv[0])):
-        say('  %-24s %6d snapshot(s), %d FOREVER' % (t, n, forever_by_type.get(t, 0)))
+        say('  %-24s %6d snapshot(s), %d FOREVER, %d UNKNOWN' % (t, n, forever_by_type.get(t, 0), unknown_by_type.get(t, 0)))
+    if unknown:
+        say('%d snapshot(s) have UNKNOWN expiry: RSC returned no retention for the copy on the cluster (often a snapshot that now exists only as an '
+            'archive or replica copy, see otherLocations). They are marked deleteEligible No and are not deleted by a deletion run.' % len(unknown), 'yellow')
     blocked = [r for r in snap_rows if r['deleteEligible'] == 'No']
     if blocked:
-        say('%d snapshot(s) are marked deleteEligible No (locked, on legal hold, already being deleted or no retention info). '
+        say('%d snapshot(s) are marked deleteEligible No (locked, on legal hold, already being deleted or UNKNOWN expiry). '
             'They stay in the CSV and are not deleted by a deletion run.' % len(blocked), 'yellow')
     if retention_failed:
-        say('%d snapshot(s) have UNKNOWN expiry because the retention lookup failed. They are never treated as FOREVER.' % retention_failed, 'yellow')
+        say('%d snapshot(s) have UNKNOWN expiry because the retention lookup failed.' % retention_failed, 'yellow')
     if args.forever_expiration:
-        rows = [r for r in rows if r.get('sourceExpiry') == FOREVER]
-        say('--forever-expiration: writing the %d snapshot(s) with no expiration date.' % len(rows))
+        rows = [r for r in rows if r.get('sourceExpiry') in (FOREVER, UNKNOWN)]
+        say('--forever-expiration: writing the %d snapshot(s) with no expiration date (FOREVER) or an expiry that could not be read (UNKNOWN).' % len(rows))
         name = 'relic_snapshots_forever'
     else:
         name = 'relic_snapshots'
@@ -617,7 +641,7 @@ def run_inventory(ctx):
     say('To delete from it, remove the rows you want to keep, then run with --csv-path and --dry-run first:')
     say('  python3 get-delete-relics.py --rsc-service-account-json %s --csv-path %s --dry-run' % (args.rsc_service_account_json, path))
     if failed_clusters:
-        say('Could not read: %s. Rerun for those (--cluster-name limits a run to one cluster).' % '; '.join(failed_clusters[:PLAN_LIST_LIMIT]), 'red')
+        say('Could not read: %s. Rerun for those (--cluster limits a run to one cluster).' % '; '.join(failed_clusters[:PLAN_LIST_LIMIT]), 'red')
     say('Total run time: %s' % format_duration(time.monotonic() - ctx.start), 'cyan')
     return 1 if failed_clusters else 0
 
@@ -910,12 +934,13 @@ def print_usage_summary():
     say('List the snapshots of relic objects in RSC with their source expiry date, then delete the snapshots listed in a CSV.')
     say('')
     say('  1. List everything:      python3 get-delete-relics.py --rsc-service-account-json ./rsc-sa.json')
-    say('  2. Only no-expiry ones:  python3 get-delete-relics.py --rsc-service-account-json ./rsc-sa.json --forever-expiration')
+    say('  2. FOREVER + UNKNOWN:    python3 get-delete-relics.py --rsc-service-account-json ./rsc-sa.json --forever-expiration')
+    say('  One cluster only:        add --cluster <cluster name or id> to run 1 or 2 (nothing is read from the other clusters)')
     say('  3. Delete from the CSV:  python3 get-delete-relics.py --rsc-service-account-json ./rsc-sa.json \\')
     say('                             --csv-path ./rubrik_relic_snapshots_forever-<time>.csv --dry-run')
     say('')
-    say('  Runs 1 and 2 only write a CSV (every snapshot of every relic, with sourceExpiry, FOREVER when it has none). Edit it to keep')
-    say('  only what you want to delete. --cluster-name limits the list to one cluster.')
+    say('  Runs 1 and 2 only write a CSV (every snapshot of every relic, with sourceExpiry, FOREVER when it has none, UNKNOWN when not readable). Edit it to keep')
+    say('  only what you want to delete. --cluster <name or id> reads only that cluster.')
     say('  Run 3 reads RSC again, deletes the snapshots in the CSV that are still under a relic and are not retention locked, on legal')
     say('  hold or already being deleted, and reports which are gone. Add --dry-run first. You confirm with y or yes.')
     say("  Run 'python3 get-delete-relics.py --help' for every option.")
@@ -929,8 +954,8 @@ def build_parser():
         epilog='IMPORTANT: a run with --csv-path deletes real snapshots. Run with --dry-run first.',
         allow_abbrev=False)
     parser.add_argument('--rsc-service-account-json', help='Path to the RSC Service Account JSON. Required. RSC reads client_id, client_secret and access_token_uri.')
-    parser.add_argument('--cluster-name', '--clusterName', dest='cluster_name', help='Inventory run only: limit the list to the relics on this CDM cluster (exact name, case-insensitive). By default every CDM cluster is read.')
-    parser.add_argument('--forever-expiration', action='store_true', help='Inventory run only: write only the snapshots with no expiration date (sourceExpiry FOREVER). Snapshots whose expiry could not be read (UNKNOWN) are not included.')
+    parser.add_argument('--cluster', '--cluster-name', '--clusterName', dest='cluster_name', metavar='NAME_OR_ID', help='Inventory run only: read only this CDM cluster (its exact name, case-insensitive, or its cluster id). Nothing is read from the other clusters. By default every CDM cluster is read.')
+    parser.add_argument('--forever-expiration', action='store_true', help='Inventory run only: write only the snapshots with no expiration date (sourceExpiry FOREVER) and those whose expiry could not be read (UNKNOWN). UNKNOWN ones are marked deleteEligible No.')
     parser.add_argument('--csv-path', help='The CSV to delete from, as written by an inventory run. It needs the clusterId, objectId and snapshotId columns. It is not modified. Without it the script only writes an inventory CSV.')
     parser.add_argument('--batch-size', type=int, default=DEFAULT_BATCH_SIZE, help='Snapshots per delete call (all on one cluster). Calls run one at a time: wait for each API reply or timeout, then --batch-delay-sec before the next call. Default: 5')
     parser.add_argument('--batch-delay-sec', type=int, default=DEFAULT_BATCH_DELAY, help='Seconds to wait before each delete call after the first. Default: 30. Use 0 for no pause.')
@@ -953,7 +978,7 @@ def run(ctx):
     if args.timeout_sec is not None and args.timeout_sec < 1:
         die('--timeout-sec must be 1 or greater.')
     if args.csv_path:
-        for flag, on in (('--forever-expiration', args.forever_expiration), ('--cluster-name', args.cluster_name)):
+        for flag, on in (('--forever-expiration', args.forever_expiration), ('--cluster', args.cluster_name)):
             if on:
                 die('%s only applies to the inventory run. Filter first, then pass the CSV it wrote with --csv-path.' % flag)
     elif args.dry_run or args.skip_confirm:
