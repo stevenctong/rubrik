@@ -1,0 +1,975 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RSC Host Lifecycle Runbook</title>
+<style>
+:root {
+  --bg: #f6f7f9;
+  --card: #ffffff;
+  --fg: #1b1f24;
+  --muted: #586069;
+  --line: #d0d7de;
+  --accent: #0b6e8a;
+  --accent-soft: #e3f3f8;
+  --code-bg: #f0f2f5;
+  --dry: #1a7f37;
+  --dry-soft: #e6f4ea;
+  --real: #b42318;
+  --real-soft: #fdecea;
+  --warn: #8a5a00;
+  --warn-soft: #fff4d6;
+  --note-soft: #eaf1fb;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #12161b;
+    --card: #1a2027;
+    --fg: #e6e9ed;
+    --muted: #9aa4af;
+    --line: #313a44;
+    --accent: #5cc3df;
+    --accent-soft: #14323c;
+    --code-bg: #0f1318;
+    --dry: #5fd07b;
+    --dry-soft: #14301d;
+    --real: #ff8f84;
+    --real-soft: #3a1b18;
+    --warn: #f0c560;
+    --warn-soft: #3a2f10;
+    --note-soft: #172538;
+  }
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 64px; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 16px/1.55 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+.wrap { max-width: 980px; margin: 0 auto; padding: 0 16px 48px; }
+header.top { padding: 24px 0 8px; }
+h1 { font-size: 1.7rem; margin: 0 0 6px; line-height: 1.25; }
+h2 { font-size: 1.35rem; margin: 40px 0 10px; padding-top: 6px; border-top: 2px solid var(--line); }
+h3 { font-size: 1.12rem; margin: 26px 0 8px; }
+h4 { font-size: 1rem; margin: 18px 0 6px; }
+p { margin: 8px 0; }
+.meta { color: var(--muted); font-size: 0.92rem; }
+code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; font-size: 0.9em; overflow-wrap: anywhere; }
+pre { margin: 0; padding: 12px; background: var(--code-bg); border-radius: 6px; overflow-x: auto; font-size: 0.86rem; line-height: 1.45; }
+pre code { background: none; padding: 0; font-size: inherit; overflow-wrap: normal; }
+nav.toc {
+  position: sticky; top: 0; z-index: 10;
+  background: var(--card); border-bottom: 1px solid var(--line);
+  margin: 0 -16px; padding: 8px 16px;
+  display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 0.88rem;
+}
+nav.toc a { color: var(--accent); text-decoration: none; white-space: nowrap; }
+nav.toc a:hover { text-decoration: underline; }
+nav.toc .sep { color: var(--muted); }
+.card {
+  background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+  padding: 14px 16px; margin: 14px 0;
+}
+.card h3 { margin-top: 0; }
+.tablewrap { overflow-x: auto; margin: 10px 0; border: 1px solid var(--line); border-radius: 6px; background: var(--card); }
+table { border-collapse: collapse; width: 100%; font-size: 0.9rem; min-width: 560px; }
+th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { background: var(--accent-soft); font-weight: 600; white-space: nowrap; }
+tr:last-child td { border-bottom: none; }
+td code { white-space: nowrap; }
+td.wrapcode code { white-space: normal; }
+.grouprow td { background: var(--code-bg); font-weight: 600; }
+.cmd { border: 1px solid var(--line); border-left-width: 5px; border-radius: 6px; margin: 10px 0; background: var(--card); }
+.cmd .tag { font-size: 0.8rem; font-weight: 700; letter-spacing: 0.03em; text-transform: uppercase; padding: 6px 12px 0; }
+.cmd pre { margin: 6px 8px 8px; }
+.cmd.dry { border-left-color: var(--dry); }
+.cmd.dry .tag { color: var(--dry); }
+.cmd.real { border-left-color: var(--real); }
+.cmd.real .tag { color: var(--real); }
+.cmd.other { border-left-color: var(--accent); }
+.cmd.other .tag { color: var(--accent); }
+.warn, .note, .danger {
+  border-radius: 6px; padding: 10px 14px; margin: 12px 0; font-size: 0.95rem;
+}
+.warn { background: var(--warn-soft); border: 1px solid var(--warn); }
+.danger { background: var(--real-soft); border: 1px solid var(--real); }
+.note { background: var(--note-soft); border: 1px solid var(--accent); }
+.warn strong.l, .danger strong.l, .note strong.l { display: block; margin-bottom: 2px; }
+.know { background: var(--accent-soft); border: 1px solid var(--accent); border-radius: 8px; padding: 10px 16px; margin: 16px 0; }
+.know h4 { margin-top: 0; }
+.know ul { margin: 6px 0 4px; padding-left: 20px; }
+ul, ol { padding-left: 22px; }
+li { margin: 3px 0; }
+.badge { display: inline-block; font-size: 0.75rem; font-weight: 700; border-radius: 10px; padding: 1px 8px; vertical-align: middle; }
+.badge.dry { background: var(--dry-soft); color: var(--dry); border: 1px solid var(--dry); }
+.badge.real { background: var(--real-soft); color: var(--real); border: 1px solid var(--real); }
+.diagram { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+.diagram svg { display: block; width: 100%; max-width: 520px; height: auto; margin: 0 auto; }
+svg .box { fill: var(--card); stroke: var(--accent); stroke-width: 2; }
+svg .boxlater { fill: var(--card); stroke: var(--real); stroke-width: 2; }
+svg .chip { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.5; }
+svg .noteb { fill: var(--warn-soft); stroke: var(--warn); stroke-width: 1.5; stroke-dasharray: 5 3; }
+svg .pill { fill: var(--dry-soft); stroke: var(--dry); stroke-width: 1.2; }
+svg .num { fill: var(--accent); }
+svg .numt { fill: var(--card); font: 700 14px sans-serif; text-anchor: middle; }
+svg .title { fill: var(--fg); font: 700 15px ui-monospace, Menlo, Consolas, monospace; }
+svg .t { fill: var(--fg); font: 12px ui-monospace, Menlo, Consolas, monospace; }
+svg .ts { fill: var(--fg); font: 12.5px sans-serif; }
+svg .tm { fill: var(--muted); font: 12px sans-serif; }
+svg .tp { fill: var(--dry); font: 700 11px sans-serif; text-anchor: middle; }
+svg .tw { fill: var(--warn); font: 12px sans-serif; }
+svg .tc { text-anchor: middle; }
+svg .arrow { stroke: var(--muted); stroke-width: 2.2; fill: none; }
+svg .ah { fill: var(--muted); }
+svg .bgfill { fill: var(--card); }
+svg .div { stroke: var(--real); stroke-width: 1.5; stroke-dasharray: 6 4; }
+.legend li { margin: 4px 0; }
+.small { font-size: 0.88rem; color: var(--muted); }
+footer { margin-top: 40px; color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--line); padding-top: 10px; }
+@media (max-width: 600px) {
+  body { font-size: 15px; }
+  h1 { font-size: 1.4rem; }
+  nav.toc { font-size: 0.8rem; }
+}
+@media print {
+  body { background: #fff; color: #000; font-size: 11pt; }
+  :root, :root:not([data-theme="light"]) { --bg: #fff; --card: #fff; --fg: #000; --muted: #333; --line: #999; --code-bg: #f3f3f3; }
+  nav.toc { display: none; }
+  .wrap { max-width: none; padding: 0; }
+  h2 { page-break-after: avoid; }
+  .card, .cmd, .know, .warn, .danger, .note, .diagram, .tablewrap { page-break-inside: avoid; }
+  .tablewrap { overflow: visible; }
+  table { min-width: 0; font-size: 9pt; }
+  pre { white-space: pre-wrap; word-break: break-all; overflow: visible; }
+  a { color: #000; text-decoration: none; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="top" id="top">
+  <h1>RSC Host Lifecycle Runbook</h1>
+  <p class="meta">Steven Tong &middot; Last updated: December 2026 &middot; Python 3.9+ and the <code>requests</code> package</p>
+  <p>This runbook covers four Python scripts for Rubrik Security Cloud (RSC). Together they take a host from first registration to retirement. They <strong>add hosts</strong> and register them to a cluster, <strong>create filesets</strong> from a template, <strong>assign SLA Domains</strong>, then later <strong>clean up old hosts</strong> and <strong>clean up old snapshots</strong> that are left behind as relics. All four log in with an RSC Service Account JSON file. All four change or delete real objects. Each has a <code>--dry-run</code> that shows the plan without changing anything.</p>
+</header>
+
+<nav class="toc" aria-label="Table of contents">
+  <a href="#which">Which script</a><span class="sep">|</span>
+  <a href="#workflow">Workflow</a><span class="sep">|</span>
+  <a href="#quickstart">Quick start</a><span class="sep">|</span>
+  <a href="#d-add">add_host_fileset</a><span class="sep">|</span>
+  <a href="#d-monitor">--monitor-status</a><span class="sep">|</span>
+  <a href="#d-sla">set_sla_sql_fileset</a><span class="sep">|</span>
+  <a href="#d-del">delete_fileset_host</a><span class="sep">|</span>
+  <a href="#d-relic">get-delete-relics</a><span class="sep">|</span>
+  <a href="#trouble">Troubleshooting</a>
+</nav>
+
+<h2 id="which">Which script do I need</h2>
+<div class="tablewrap"><table>
+<thead><tr><th>I want to...</th><th>Script</th><th>Input</th><th>Output</th></tr></thead>
+<tbody>
+<tr><td>Register new hosts, refresh certificates, create a fileset from a template</td><td><code>add_host_fileset.py</code></td><td>Host CSV (or <code>--hosts</code>)</td><td>Status CSV</td></tr>
+<tr><td>Assign an SLA Domain to SQL instances or filesets on a list of hosts</td><td><code>set_sla_sql_fileset.py</code></td><td>Host CSV (or <code>--hosts</code>)</td><td>Apply CSV (one per workload)</td></tr>
+<tr><td>Delete old filesets and then the old hosts</td><td><code>delete_fileset_host.py</code></td><td>Inventory CSV from its own listing run</td><td>Status CSV</td></tr>
+<tr><td>Delete old snapshots of relic objects (Unmanaged Objects)</td><td><code>get-delete-relics.py</code></td><td>Relic snapshot CSV from its own listing run</td><td>Status CSV</td></tr>
+</tbody></table></div>
+
+<h2 id="workflow">Overall workflow</h2>
+<p>Add and protect hosts with scripts 1 and 2. Later, retire them with scripts 3 and 4. The two delete scripts never guess: each one first writes a listing CSV, you remove the rows you want to keep, then you run it with <code>--csv-path</code>.</p>
+
+<div class="diagram">
+<svg viewBox="0 0 460 960" role="img" aria-labelledby="wf-title wf-desc" xmlns="http://www.w3.org/2000/svg">
+  <title id="wf-title">Host lifecycle workflow</title>
+  <desc id="wf-desc">hosts.csv goes into add_host_fileset.py, then set_sla_sql_fileset.py. Later, delete_fileset_host.py lists to a CSV, you edit it, a dry run precedes the real delete of filesets then hosts. Then get-delete-relics.py lists relic snapshots to a CSV, you edit it, a dry run precedes the real delete.</desc>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path class="ah" d="M0,0 L10,5 L0,10 z"/>
+    </marker>
+  </defs>
+
+  <!-- input chip -->
+  <rect class="chip" x="60" y="8" width="340" height="34" rx="8"/>
+  <text class="t tc" x="230" y="30">hosts.csv (column: hostname)</text>
+  <line class="arrow" x1="230" y1="42" x2="230" y2="70" marker-end="url(#arr)"/>
+
+  <!-- box 1 -->
+  <rect class="box" x="20" y="72" width="420" height="152" rx="10"/>
+  <circle class="num" cx="44" cy="98" r="13"/><text class="numt" x="44" y="103">1</text>
+  <circle class="num" cx="72" cy="98" r="13"/><text class="numt" x="72" y="103">2</text>
+  <text class="title" x="94" y="103">add_host_fileset.py</text>
+  <text class="ts" x="36" y="130">register -&gt; update certificate -&gt; create fileset</text>
+  <text class="t" x="36" y="150">In:  hosts.csv, template name, cluster</text>
+  <text class="t" x="36" y="168">Out: rubrik_host_fileset_status-&lt;time&gt;.csv</text>
+  <text class="tm" x="36" y="194">--monitor-status follows slow runs</text>
+  <text class="tm" x="36" y="215">New filesets have no SLA yet.</text>
+
+  <line class="arrow" x1="230" y1="224" x2="230" y2="262" marker-end="url(#arr)"/>
+  <text class="tm" x="242" y="248">same hosts.csv</text>
+
+  <!-- box 2 -->
+  <rect class="box" x="20" y="264" width="420" height="140" rx="10"/>
+  <circle class="num" cx="44" cy="290" r="13"/><text class="numt" x="44" y="295">3</text>
+  <text class="title" x="68" y="295">set_sla_sql_fileset.py</text>
+  <text class="ts" x="36" y="322">assign an SLA to SQL instances or filesets</text>
+  <text class="t" x="36" y="342">In:  hosts.csv, SLA name (hosts.csv updated)</text>
+  <text class="t" x="36" y="360">Out: rubrik_&lt;sql|fileset&gt;_sla_apply-&lt;time&gt;.csv</text>
+
+  <!-- divider -->
+  <line class="div" x1="20" y1="432" x2="440" y2="432"/>
+  <rect class="bgfill" x="100" y="420" width="260" height="24"/>
+  <text class="tm tc" x="230" y="437" style="font-weight:700">LATER: retire old hosts and data</text>
+
+  <!-- box 3 -->
+  <rect class="boxlater" x="20" y="462" width="420" height="206" rx="10"/>
+  <circle class="num" cx="44" cy="488" r="13"/><text class="numt" x="44" y="493">4</text>
+  <text class="title" x="68" y="493">delete_fileset_host.py</text>
+  <text class="ts" x="36" y="518">A. List run (no --csv-path) writes the inventory:</text>
+  <text class="t" x="52" y="536">rubrik_host_fileset_inventory-&lt;time&gt;.csv</text>
+  <text class="ts" x="36" y="556">B. Edit the CSV: keep only rows to delete</text>
+  <text class="ts" x="36" y="576">C. --csv-path that.csv --dry-run, then real run:</text>
+  <text class="ts" x="52" y="594">delete filesets first, then hosts</text>
+  <text class="t" x="36" y="616">Out: rubrik_delete_fileset_host_status-&lt;time&gt;.csv</text>
+  <text class="tm" x="36" y="644">hosts only if no filesets remain</text>
+
+  <line class="arrow" x1="230" y1="668" x2="230" y2="690" marker-end="url(#arr)"/>
+
+  <!-- relic note -->
+  <rect class="noteb" x="20" y="692" width="420" height="58" rx="8"/>
+  <text class="tw" x="32" y="712">Default: fileset snapshots are expired at once.</text>
+  <text class="tw" x="32" y="730">Only --relic-snapshots keeps them as relics</text>
+  <text class="tw" x="32" y="744">(Unmanaged Objects). Those relics feed step 5.</text>
+
+  <line class="arrow" x1="230" y1="750" x2="230" y2="772" marker-end="url(#arr)"/>
+
+  <!-- box 4 -->
+  <rect class="boxlater" x="20" y="774" width="420" height="176" rx="10"/>
+  <circle class="num" cx="44" cy="800" r="13"/><text class="numt" x="44" y="805">5</text>
+  <text class="title" x="68" y="805">get-delete-relics.py</text>
+  <text class="ts" x="36" y="830">A. List run writes the relic snapshots:</text>
+  <text class="t" x="52" y="848">rubrik_relic_snapshots[_forever]-&lt;time&gt;.csv</text>
+  <text class="ts" x="36" y="868">B. Edit the CSV, then C. --csv-path that.csv</text>
+  <text class="ts" x="52" y="886">then the real run</text>
+  <text class="t" x="36" y="906">Out: rubrik_relic_snapshots_delete_status-&lt;time&gt;.csv</text>
+  <text class="tm" x="36" y="932">never deletes UNKNOWN or locked</text>
+</svg>
+</div>
+
+<h3>Legend</h3>
+<ol class="legend">
+  <li><strong>Add hosts</strong> with <code>add_host_fileset.py</code>: hosts not on the cluster are registered, then get a certificate update.</li>
+  <li><strong>Create filesets</strong> with the same script: the existing fileset template is applied to each new host, and to listed hosts on the cluster that lack it. Run order inside the script is register, certificate, fileset.</li>
+  <li><strong>Assign SLAs</strong> with <code>set_sla_sql_fileset.py</code>, using the same host list. It applies the fileset template first to any host that lacks it, then assigns the SLA. It updates the host CSV in place and keeps a <code>.bak</code>.</li>
+  <li><strong>Clean up old hosts</strong> with <code>delete_fileset_host.py</code>. A listing run writes the inventory CSV. You edit it. A dry run, then the real run, deletes the filesets and then the hosts that have no filesets left.</li>
+  <li><strong>Clean up old snapshots</strong> with <code>get-delete-relics.py</code>. It lists snapshots of relic objects (the ones step 4 leaves behind only if you used <code>--relic-snapshots</code>, plus any older relics) and deletes the snapshots you keep in the CSV.</li>
+  <li>Every delete script reads a CSV that its own listing run wrote. Always: list, edit the CSV, then run.</li>
+</ol>
+
+<h2 id="quickstart">Quick start</h2>
+<div class="warn"><strong class="l">Before you start.</strong>These scripts register hosts, change SLAs and delete filesets, hosts and snapshots. Add <code>--dry-run</code> to any command to see the plan without changing anything. Each real run still asks you to type <code>y</code> or <code>yes</code> (unless you add <code>--skip-confirm</code>). Commands use placeholders: <code>./rsc-sa.json</code>, <code>cluster01</code>, <code>'Windows File Share'</code>, <code>hosts.csv</code>, <code>Gold</code>. A template name with a space needs straight quotes.</div>
+
+<div class="card" id="qs-add">
+<h3>1 and 2. add_host_fileset.py</h3>
+<p>Register hosts, update certificates and create a fileset from the template <code>Windows File Share</code>, then follow the hosts until they settle.</p>
+<div class="cmd real"><div class="tag">Registers hosts, updates certificates, creates filesets</div>
+<pre><code>python3 add_host_fileset.py \
+  --rsc-service-account-json ./rsc-sa.json \
+  --cluster-name cluster01 \
+  --host-csv-path ./hosts.csv \
+  --fileset-name 'Windows File Share' \
+  --monitor-status</code></pre></div>
+<div class="warn"><strong class="l">Note.</strong>The real run registers real hosts. <code>--monitor-status</code> is ignored with <code>--dry-run</code>.</div>
+<div class="cmd other"><div class="tag">One step only</div>
+<pre><code># register only, no template needed
+python3 add_host_fileset.py --rsc-service-account-json ./rsc-sa.json --cluster-name cluster01 \
+  --host-csv-path ./hosts.csv --do-only-register-host
+
+# update the certificate only, on listed hosts already on the cluster that are not CONNECTED
+# (add --force-rbs-update to update every listed host). No template needed.
+python3 add_host_fileset.py --rsc-service-account-json ./rsc-sa.json --cluster-name cluster01 \
+  --host-csv-path ./hosts.csv --do-only-update-rbs
+
+# create the fileset only, on hosts already on the cluster
+python3 add_host_fileset.py --rsc-service-account-json ./rsc-sa.json --cluster-name cluster01 \
+  --host-csv-path ./hosts.csv --fileset-name 'Windows File Share' --do-only-create-fileset</code></pre></div>
+</div>
+
+<div class="card" id="qs-sla">
+<h3>3. set_sla_sql_fileset.py</h3>
+<p>Assign the SLA <code>Gold</code> to the filesets on the hosts, or to SQL instances and filesets in one run.</p>
+<div class="cmd real"><div class="tag">Assigns SLAs (never reverts them)</div>
+<pre><code>python3 set_sla_sql_fileset.py \
+  --rsc-service-account-json ./rsc-sa.json \
+  --assign filesetOnly \
+  --host-csv-path ./hosts.csv \
+  --fileset-name 'Windows File Share' \
+  --sla-name Gold \
+  --cluster-name cluster01</code></pre></div>
+<div class="warn"><strong class="l">Note.</strong>The host CSV (<code>--host-csv-path</code>) is updated in place by a real run (columns <code>executed_sql</code>, <code>executed_fileset</code>, <code>rbsState</code>; original kept once as <code>hosts.csv.bak</code>).</div>
+<div class="cmd other"><div class="tag">SQL and filesets in one run, each with its own SLA </div>
+<pre><code>python3 set_sla_sql_fileset.py --rsc-service-account-json ./rsc-sa.json --assign both \
+  --host-csv-path ./hosts.csv --fileset-name 'Windows File Share' \
+  --sql-sla-name Gold --fileset-sla-name Gold --cluster-name cluster01</code></pre></div>
+<div class="cmd other"><div class="tag">Check where a run got to later (read-only)</div>
+<pre><code>python3 set_sla_sql_fileset.py --rsc-service-account-json ./rsc-sa.json \
+  --check-apply-csv-status ./rubrik_fileset_sla_apply-&lt;time&gt;.csv</code></pre></div>
+</div>
+
+<div class="card" id="qs-del">
+<h3>4. delete_fileset_host.py</h3>
+<p>Three kinds of run: list everything, list one SLA, delete from a CSV.</p>
+<div class="cmd dry"><div class="tag">Listing run: all Windows and Linux hosts and filesets (changes nothing)</div>
+<pre><code>python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json</code></pre></div>
+<div class="cmd dry"><div class="tag">Listing run: only filesets with one effective SLA (changes nothing)</div>
+<pre><code>python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json --sla 'Gold'</code></pre></div>
+<p>Open the CSV it wrote, delete the rows you want to keep, save. Then:</p>
+<div class="cmd real"><div class="tag">DELETES filesets (expires their snapshots), then DELETES hosts</div>
+<pre><code>python3 delete_fileset_host.py \
+  --rsc-service-account-json ./rsc-sa.json \
+  --cluster-name cluster01 \
+  --csv-path ./rubrik_host_fileset_inventory_sla_Gold-&lt;time&gt;.csv</code></pre></div>
+<div class="danger"><strong class="l">This cannot be undone.</strong>By default the fileset snapshots are expired immediately. Add <code>--relic-snapshots</code> to keep them as relics instead.</div>
+<div class="cmd other"><div class="tag">One step only</div>
+<pre><code># filesets only, --cluster-name not needed
+python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
+  --csv-path ./rubrik_host_fileset_inventory_sla_Gold-&lt;time&gt;.csv --do-only-delete-fileset
+
+# hosts only (those with no filesets left in RSC), later, after RSC finished the fileset deletes
+python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
+  --csv-path ./rubrik_host_fileset_inventory_sla_Gold-&lt;time&gt;.csv --do-only-delete-host</code></pre></div>
+</div>
+
+<div class="card" id="qs-relic">
+<h3>5. get-delete-relics.py</h3>
+<div class="cmd dry"><div class="tag">Listing run: relic snapshots with no expiry (FOREVER) or unreadable expiry (UNKNOWN), one cluster</div>
+<pre><code>python3 get-delete-relics.py \
+  --rsc-service-account-json ./rsc-sa.json \
+  --forever-expiration \
+  --cluster cluster01</code></pre></div>
+<p>Open the CSV, delete the rows you want to keep, save. Then:</p>
+<div class="cmd real"><div class="tag">DELETES snapshots</div>
+<pre><code>python3 get-delete-relics.py \
+  --rsc-service-account-json ./rsc-sa.json \
+  --csv-path ./rubrik_relic_snapshots_forever-&lt;time&gt;.csv</code></pre></div>
+<div class="danger"><strong class="l">This cannot be undone.</strong>Locked, legal-hold, pending-deletion and UNKNOWN snapshots are never deleted, even if they are in the CSV.</div>
+</div>
+
+<h2 id="details">Details</h2>
+<p class="small">Sections follow the workflow order. Defaults below come from each script's <code>build_parser()</code> and constants. Every script prints a short usage summary when run with no arguments, and every script exits 130 on Ctrl+C.</p>
+
+<!-- ======================================================= -->
+<h3 id="d-add">1 and 2. add_host_fileset.py</h3>
+
+<h4>What it does</h4>
+<p>Registers hosts that are not on a Rubrik cluster, updates the certificate of hosts it just registered and of listed hosts on the cluster that are not CONNECTED, and creates a fileset from an existing fileset template on the new hosts and on listed hosts that have no fileset from that template. Each step can run alone. By default it works through RSC in bulk (one call per batch of hosts). With <code>--cdm-api</code> it works through the CDM REST API of one cluster node instead. No SLA is assigned, so the new filesets are unprotected until you run <code>set_sla_sql_fileset.py</code>.</p>
+
+<h4>Inputs</h4>
+<ul>
+<li><strong>Host CSV</strong> (<code>--host-csv-path</code>): a header row with a column named <code>hostname</code>, <code>host</code>, <code>name</code> or <code>sqlhost</code> (first match is used). Other columns are ignored. The file is never modified. Or give <code>--hosts</code> (space or comma separated). If both are given, the CSV wins.</li>
+<li>Names are matched exactly (case-insensitive). List hosts the way RSC names them, for example the full domain name.</li>
+<li>The fileset template (<code>--fileset-name</code> or <code>--fileset-template-id</code>) must already exist on the cluster. It is never created or changed.</li>
+<li>Service account JSON: <code>client_id</code>, <code>client_secret</code>, <code>access_token_uri</code>.</li>
+</ul>
+
+<h4>Outputs</h4>
+<p>One status CSV per run: <code>&lt;prefix&gt;host_fileset_status-&lt;timestamp&gt;.csv</code> (default prefix <code>./rubrik_</code>), one row per host. It is written before anything is sent (a dry run shows what would be done), rewritten after registration, and rewritten at the end. On Ctrl+C it is finalized first.</p>
+<div class="tablewrap"><table>
+<thead><tr><th>Column</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>host</code></td><td>The host as you listed it.</td></tr>
+<tr><td><code>cluster</code></td><td>The cluster the host is on or will be added to.</td></tr>
+<tr><td><code>hostStatus</code></td><td><code>Not registered</code>, <code>On cluster</code>, <code>Different cluster</code>, or <code>Ambiguous on cluster</code>.</td></tr>
+<tr><td><code>rbsState</code></td><td>RBS connection state from the inventory read at the start (CONNECTED, DISCONNECTED ...). Blank for a host not registered yet.</td></tr>
+<tr><td><code>hostAddStatus</code></td><td>Already added, To be added, Added, Add submitted, Add failed, Add not confirmed, Add not confirmed (timed out), Cancelled (not sent), Interrupted (not confirmed), Not added (...). See status values below.</td></tr>
+<tr><td><code>certUpdateStatus</code></td><td>To be updated, Update requested, Update failed, Update not confirmed, Update not confirmed (timed out), Cancelled (not sent), Interrupted (not confirmed), Not updated (host add failed / not confirmed), Not updated (CONNECTED), Not updated (state unknown), or n/a.</td></tr>
+<tr><td><code>filesetStatus</code></td><td>Already has fileset, To be created, Created, Create failed, Create not confirmed, Create not confirmed (timed out), or Not created (with the reason).</td></tr>
+<tr><td><code>filesetTemplate</code>, <code>filesetId</code></td><td>Template name, and the id of the fileset the host already had or the one created.</td></tr>
+<tr><td><code>otherClusters</code></td><td>Other clusters the same host name is registered to.</td></tr>
+<tr><td><code>finalHostState</code></td><td>From the final inventory: <code>Registered on &lt;cluster&gt;</code>, <code>Not found</code>, <code>On a different cluster: &lt;names&gt;</code>, or blank when no final check was made.</td></tr>
+<tr><td><code>finalRbsState</code></td><td>RBS state now, for example CONNECTED or DISCONNECTED.</td></tr>
+<tr><td><code>finalFileset</code></td><td><code>Has fileset</code>, <code>No fileset</code>, or <code>n/a</code> when no template was used.</td></tr>
+<tr><td><code>osType</code>, <code>hostId</code>, <code>clusterId</code></td><td>Identifiers from RSC.</td></tr>
+<tr><td><code>detail</code></td><td>Reason for a failure, or a note. With <code>--monitor-status</code> it can carry a <code>history:</code> trail.</td></tr>
+</tbody></table></div>
+
+<h4>Step by step</h4>
+<ol>
+<li>Read the hosts (CSV or <code>--hosts</code>). Read the host inventory once from RSC for all clusters (for one host root, see <code>--host-root</code>).</li>
+<li>Look up the fileset template on <code>--cluster-name</code>.</li>
+<li>Sort each host into one list:
+  <ul>
+  <li><strong>Not registered</strong>: not in the inventory on any cluster. Registered here, certificate updated, fileset created.</li>
+  <li><strong>On the cluster</strong>: already registered here. Not registered again. Gets a fileset only if it lacks one from the template. Gets a certificate update only if its RBS state is not CONNECTED.</li>
+  <li><strong>Different cluster</strong>: registered only to another cluster. It is registered to this cluster as well, then handled like a new host. (A <code>--do-only-update-rbs</code> or <code>--do-only-create-fileset</code> run flags it instead. Not detected with <code>--cdm-api</code>.)</li>
+  <li><strong>Ambiguous</strong>: more than one host on the cluster has that name. Reported and skipped.</li>
+  </ul></li>
+<li>Show the plan and write the status CSV. Ask for <code>y</code> or <code>yes</code> (always, unless <code>--skip-confirm</code>; <code>--dry-run</code> stops here).</li>
+<li>Run up to three steps, one call per <code>--batch-size</code> hosts, one call at a time. A failed call does not stop the others:
+  <ol type="a">
+  <li><strong>Register</strong> hosts in the Not registered list with the asynchronous call (<code>bulkRegisterHostAsync</code>). RSC registers them in the background.</li>
+  <li><strong>Update certificate</strong> (<code>bulkUpdateHost</code>) of hosts just registered (only if registration was confirmed) and of listed hosts on the cluster whose RBS state is not CONNECTED. A CONNECTED host, or one with unknown state, is left alone unless <code>--force-rbs-update</code>.</li>
+  <li><strong>Create fileset</strong> (<code>bulkCreateFilesets</code>) on every host that needs it. A host whose registration failed or was not confirmed is skipped. A failed certificate update does not stop this step.</li>
+  </ol></li>
+<li>Read a fresh inventory once and fill <code>finalHostState</code>, <code>finalRbsState</code>, <code>finalFileset</code>. This is a snapshot, not a wait, and it never changes the exit code. It is skipped for a dry run, a cancelled run and a run that sent nothing. With <code>--monitor-status</code> it is replaced by a poll loop.</li>
+</ol>
+
+<h4>Options</h4>
+<div class="tablewrap"><table>
+<thead><tr><th>Flag</th><th>Default</th><th>What it does</th></tr></thead>
+<tbody>
+<tr class="grouprow"><td colspan="3">Login and targets</td></tr>
+<tr><td><code>--rsc-service-account-json</code></td><td>required</td><td>Path to the service account JSON. With <code>--cdm-api</code> the same file logs in to the node (client_id and client_secret only).</td></tr>
+<tr><td><code>--cluster-name</code> (alias <code>--clusterName</code>)</td><td>required</td><td>Exact cluster name. Required except with <code>--cdm-api</code> plus <code>--cdm-cluster-address</code>.</td></tr>
+<tr><td><code>--hosts HOST ...</code></td><td>none</td><td>Host names, space or comma separated. The CSV wins if both are given.</td></tr>
+<tr><td><code>--host-csv-path</code></td><td>none</td><td>Host CSV. Not modified.</td></tr>
+<tr><td><code>--fileset-name</code></td><td>none</td><td>Existing template name on the cluster (exact, case-insensitive). Not needed with <code>--do-only-register-host</code> or <code>--do-only-update-rbs</code>.</td></tr>
+<tr><td><code>--fileset-template-id</code></td><td>none</td><td>Template id instead of the name. With <code>--cdm-api</code> it must be the CDM id (<code>FilesetTemplate:::&lt;uuid&gt;</code>). Do not combine with <code>--fileset-name</code>.</td></tr>
+<tr><td><code>--host-root</code></td><td>WINDOWS_HOST_ROOT</td><td>WINDOWS_HOST_ROOT or LINUX_HOST_ROOT. Selects the inventory and template to read.</td></tr>
+<tr class="grouprow"><td colspan="3">Run only one step (cannot be combined)</td></tr>
+<tr><td><code>--do-only-register-host</code></td><td>off</td><td>Register the Not registered hosts and stop. No template needed.</td></tr>
+<tr><td><code>--do-only-update-rbs</code></td><td>off</td><td>Update the certificate of listed hosts already on the cluster that are not CONNECTED, and stop. No template needed. A host not registered yet is flagged and the exit code is 1.</td></tr>
+<tr><td><code>--do-only-create-fileset</code></td><td>off</td><td>Create the fileset on listed hosts already on the cluster that lack it, and stop. Needs a template. A host not registered yet is flagged and the exit code is 1.</td></tr>
+<tr><td><code>--force-rbs-update</code></td><td>off</td><td>Update the certificate of every listed host on the cluster, CONNECTED or not. Applies to the full run and <code>--do-only-update-rbs</code> only. Untested on a CONNECTED host: try one host first.</td></tr>
+<tr class="grouprow"><td colspan="3">Batching and timeouts</td></tr>
+<tr><td><code>--batch-size</code></td><td>5</td><td>Hosts per bulk call, for each of the three steps. With <code>--cdm-api</code> only registration is bulk.</td></tr>
+<tr><td><code>--batch-delay-sec</code></td><td>30</td><td>Pause before each batch after the first, within each step. 0 means no pause. The first batch of a step never waits.</td></tr>
+<tr><td><code>--timeout-sec</code></td><td>none</td><td>Seconds to wait for each call, for all three steps. A step flag below wins. Without any, registration waits 1800 s and the other two 900 s.</td></tr>
+<tr><td><code>--register-host-timeout-sec</code></td><td>1800</td><td>Wait per registration call (30 minutes), or <code>--timeout-sec</code> if given.</td></tr>
+<tr><td><code>--update-rbs-timeout-sec</code></td><td>900</td><td>Wait per certificate update call (15 minutes), or <code>--timeout-sec</code> if given.</td></tr>
+<tr><td><code>--create-fileset-timeout-sec</code></td><td>900</td><td>Wait per fileset call (15 minutes), or <code>--timeout-sec</code> if given.</td></tr>
+<tr class="grouprow"><td colspan="3">Monitoring (see the next section)</td></tr>
+<tr><td><code>--monitor-status</code></td><td>off</td><td>Poll the inventory and follow hosts until they settle. Ignored with <code>--dry-run</code>.</td></tr>
+<tr><td><code>--register-poll-interval-sec</code></td><td>900</td><td>During registration, read the inventory between calls once this many seconds have passed.</td></tr>
+<tr><td><code>--monitor-interval-sec</code></td><td>300</td><td>Seconds between inventory polls after the calls.</td></tr>
+<tr><td><code>--monitor-retries</code></td><td>3</td><td>Polls in a row with no increase before the monitor stops.</td></tr>
+<tr class="grouprow"><td colspan="3">CDM REST API mode</td></tr>
+<tr><td><code>--cdm-api</code></td><td>off</td><td>Do the whole run through the CDM REST API of one node. Bulk register (<code>POST /v1/host/bulk_background</code>), then refresh certificate and create fileset one host per call. Inventory covers that cluster only, so a host on a different cluster is not detected.</td></tr>
+<tr><td><code>--cdm-cluster-address</code></td><td>none</td><td>With <code>--cdm-api</code>: node IP or name. RSC is then not contacted and <code>--cluster-name</code> is not needed. Without it the node is found through RSC.</td></tr>
+<tr><td><code>--cdm-pause-sec</code></td><td>1</td><td>With <code>--cdm-api</code>: pause between the one-host-at-a-time calls.</td></tr>
+<tr><td><code>--cdm-fileset-filter</code></td><td>empty</td><td>With <code>--cdm-api</code>: narrow the fileset list by name. Rarely needed.</td></tr>
+<tr class="grouprow"><td colspan="3">Output and safety</td></tr>
+<tr><td><code>--csv-output-prefix</code></td><td>./rubrik_</td><td>Folder and prefix for the status CSV. The folder must exist.</td></tr>
+<tr><td><code>--verify-ssl</code></td><td>off</td><td>Verify the TLS certificate. Off by default so self-signed certificates work.</td></tr>
+<tr><td><code>--dry-run</code></td><td>off</td><td>Show the plan and write the status CSV. Send nothing. No final check.</td></tr>
+<tr><td><code>--skip-confirm</code></td><td>off</td><td>Skip the <code>y</code>/<code>yes</code> prompt.</td></tr>
+</tbody></table></div>
+
+<h4>Safety behaviors</h4>
+<ul>
+<li><strong>Dry run</strong> shows the plan and the status CSV (what would be done). Nothing is sent to RSC or the cluster.</li>
+<li><strong>Confirmation</strong>: you must type <code>y</code> or <code>yes</code> (any case). Anything else cancels, marks pending rows <code>Cancelled (not sent)</code> and exits 0.</li>
+<li><strong>Never created or changed</strong>: the fileset template, the source CSV, SLAs.</li>
+<li><strong>Skipped</strong>: hosts with a duplicate name on the cluster (Ambiguous); a host whose registration failed or was not confirmed gets no certificate update and no fileset; a CONNECTED host gets no certificate update; a host whose RBS state is unknown gets no certificate update; a host that already has a fileset from the template is not given another.</li>
+</ul>
+
+<h4>Batching, timeouts and 504</h4>
+<ul>
+<li>Bulk calls run one at a time. The script waits for each reply (or timeout), then <code>--batch-delay-sec</code>, then sends the next batch.</li>
+<li>RSC answers its own gateway timeout (HTTP 502, 503 or 504, or a GraphQL error with one of those codes) after about 300 seconds. That is <strong>not a failure</strong>. The request was sent and RSC may still finish it. The host is marked <code>... not confirmed (timed out)</code>. The same applies to the script's own call timeout.</li>
+<li>Check <code>finalHostState</code>, <code>finalRbsState</code> or <code>finalFileset</code> (or use <code>--monitor-status</code>), then rerun. Hosts that already have what they need are skipped on a rerun. A smaller <code>--batch-size</code> makes each call shorter.</li>
+<li>A fileset batch that RSC rejects with "already applied" fails as a whole. Rerun: hosts that have the fileset are skipped.</li>
+</ul>
+
+<h4>Status values</h4>
+<div class="tablewrap"><table>
+<thead><tr><th>Value</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>Added</code></td><td>RSC listed the host with an id in the registration reply (or a poll found it registered).</td></tr>
+<tr><td><code>Add submitted</code></td><td>Registration was accepted but the host was not listed with an id. Not an error. Its certificate and fileset steps are Not done: rerun later. The run exits 0 for this alone.</td></tr>
+<tr><td><code>Add not confirmed (timed out)</code></td><td>No answer in time. RSC may still have registered the host. Check <code>finalHostState</code>.</td></tr>
+<tr><td><code>Update requested</code></td><td>RSC accepted the call and listed the host. The host replaces its certificate afterwards, so CONNECTED can take a while.</td></tr>
+<tr><td><code>Not updated (CONNECTED)</code></td><td>Already on the cluster and connected. Left alone.</td></tr>
+<tr><td><code>Not updated (state unknown)</code></td><td>On the cluster, RSC returned no state. Left alone.</td></tr>
+<tr><td><code>Created</code></td><td>RSC returned a fileset id for the host. Ids are matched to hosts by the order sent, and a count mismatch is flagged.</td></tr>
+<tr><td><code>Already has fileset</code></td><td>The host has a live fileset from the template. Skipped.</td></tr>
+<tr><td><code>Not added (...)</code> / <code>Not created (...)</code></td><td>Nothing was done, with the reason: more than one host with this name, host add failed, or the run does not register hosts.</td></tr>
+<tr><td><code>Cancelled (not sent)</code> / <code>Interrupted (not confirmed)</code></td><td>You answered no, or pressed Ctrl+C. A call already sent may still complete.</td></tr>
+</tbody></table></div>
+
+<h4>Exit codes</h4>
+<div class="tablewrap"><table>
+<thead><tr><th>Code</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>0</td><td>Every step that was sent succeeded. Also: dry run, cancelled run, and a run with only <code>Add submitted</code> hosts. The final inventory check never changes it (a host still CONNECTING is not an error).</td></tr>
+<tr><td>1</td><td>A call failed, a host was not confirmed, a listed host was not touched (duplicate name, or not registered in a <code>--do-only-update-rbs</code> or <code>--do-only-create-fileset</code> run), or an argument error.</td></tr>
+<tr><td>130</td><td>Ctrl+C. The status CSV is finalized first.</td></tr>
+</tbody></table></div>
+<p class="small">With <code>--monitor-status</code> the exit code follows the monitor, see the next section.</p>
+
+<div class="know"><h4>Things to know</h4><ul>
+<li>The host CSV is never modified. Only the status CSV is written.</li>
+<li>The inventory is read for one host root. A host registered under the other root is not seen and looks Not registered. Use the right <code>--host-root</code>.</li>
+<li>Host names must match exactly. A short name for a host RSC knows by its full name looks Not registered.</li>
+<li>The certificate update does not wait for hosts to reconnect before the filesets are created.</li>
+<li>A template name with a space needs straight quotes. Curly quotes copied from a document split it and give <code>error: unrecognized arguments</code>.</li>
+<li>The reply shape of <code>bulkRegisterHostAsync</code> was not in any capture, so try it on one or two hosts first.</li>
+<li>With <code>--cdm-api</code>, the service account must be allowed to read the cluster nodes in RSC, or give <code>--cdm-cluster-address</code>. Not yet run in CDM mode (per the script): a large batch, an already registered host, the other-cluster case, and <code>--register-host-timeout-sec</code> on a slow cluster.</li>
+<li>Next step: assign an SLA with <code>set_sla_sql_fileset.py</code>.</li>
+</ul></div>
+
+<!-- ======================================================= -->
+<h4 id="d-monitor">--monitor-status</h4>
+<p>Many calls time out, so the status a call returns often does not show what really happened. With <code>--monitor-status</code> the single final check is replaced by a poll loop that follows the hosts until they settle. It is ignored with <code>--dry-run</code>.</p>
+<ol>
+<li><strong>During registration</strong>: between two registration calls, once 15 minutes have passed since the last read (<code>--register-poll-interval-sec</code>, default 900), it reads the inventory for this cluster. Hosts found registered get their next step right away, in batches: a certificate update if DISCONNECTED, the fileset if CONNECTED and without one. They are left out of the registration calls still to send, and <code>hostAddStatus</code> reads <code>Added (found registered by a poll)</code>. The check happens before a call, so it can be a few minutes late when calls are slow.</li>
+<li><strong>After the calls</strong>: it reads the inventory right away and prints how many hosts are registered, CONNECTED and have the fileset, with each host's original state and state now.</li>
+<li><strong>Send what is outstanding</strong>, in batches of <code>--batch-size</code> with <code>--batch-delay-sec</code> between them: a certificate update to registered hosts that are not CONNECTED, and the fileset to CONNECTED hosts that lack it. Each step is sent to a host at most once. The monitor never registers a host, and holds back a host whose own call was not confirmed until poll 2.</li>
+<li><strong>Poll every 5 minutes</strong> (<code>--monitor-interval-sec</code>, default 300). It prints "Next poll in 5 minutes" and how many more hosts are registered, CONNECTED and have the fileset since the last poll.</li>
+<li><strong>Stop</strong> when none of the three counts went up for 3 polls in a row (<code>--monitor-retries</code>, default 3, so about 15 minutes at the default interval), or when everything is complete. An increase resets the count, and so does a poll right after the monitor sent calls or held some back. It then prints what is complete and, by reason, what is not.</li>
+</ol>
+<ul>
+<li>There is no time limit. <strong>Press Ctrl+C at any time</strong> to stop. The status CSV is saved after every poll.</li>
+<li><strong>The detail column</strong>: for a host whose call status is stale, <code>detail</code> becomes <code>Final inventory state: &lt;registered, RBS state, fileset&gt;; history: &lt;what the polls and the monitor sent, oldest first&gt;; &lt;the original detail&gt;</code>. A step sent after the last read says "sent after that read". Example fragment: <code>history: registration poll 1: found registered on the cluster (DISCONNECTED); registration poll 1: certificate update requested (sent after that read); registration poll 2: fileset created (sent after that read)</code>.</li>
+<li>The call columns (<code>hostAddStatus</code>, <code>certUpdateStatus</code>, <code>filesetStatus</code>) keep what the run's own calls returned. Only a step that a poll or the monitor sent itself shows that call's result. The final columns show the real state.</li>
+</ul>
+<div class="tablewrap"><table>
+<thead><tr><th>Exit code with --monitor-status</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>0</td><td>Every host is complete: registered, CONNECTED and with the fileset, for the steps of the run.</td></tr>
+<tr><td>1</td><td>Not every host is complete when the monitor stops (or a host was left untouched).</td></tr>
+<tr><td>130</td><td>Ctrl+C.</td></tr>
+</tbody></table></div>
+<div class="cmd other"><div class="tag">Tuning the monitor</div>
+<pre><code>python3 add_host_fileset.py --rsc-service-account-json ./rsc-sa.json --cluster-name cluster01 \
+  --host-csv-path ./hosts.csv --fileset-name 'Windows File Share' \
+  --monitor-status --monitor-interval-sec 300 --monitor-retries 3 --register-poll-interval-sec 900</code></pre></div>
+
+<!-- ======================================================= -->
+<h3 id="d-sla">3. set_sla_sql_fileset.py</h3>
+
+<h4>What it does</h4>
+<p>Assigns an SLA Domain to the SQL instances or filesets on a list of hosts in RSC. It is the apply-only Python port of the <code>-action Apply</code> path of <code>Set-SLA-SQL-Fileset.ps1</code>. The timing test and the inventory writers stay in the PowerShell script. This script can read the inventory CSVs they write (<code>--inventory-csv</code>). It works against RSC-P and RSC: it looks up SQL hosts as PhysicalHost (RSC-P) first, then as MSSQL_HOST (RSC), uses the first that returns hosts, and prints which one it used.</p>
+<p><code>--assign</code> picks the workload: <code>sqlOnly</code>, <code>filesetOnly</code> or <code>both</code>. With <code>both</code>, one host list is used for two independent passes, SQL first then filesets. Each pass has its own plan, its own confirmation and its own Apply CSV. A failure in one pass does not stop the other.</p>
+
+<h4>Availability Groups (SQL)</h4>
+<p>A database in an Availability Group (AG) is protected at the AG, not at the instance. This is on by default for the SQL pass. For each SQL host found live from RSC, the script lists the host's databases and takes the AG from each database's logical path. It then reads each AG from RSC for its own SLA, so an AG already on the target SLA is skipped (<code>AlreadyOnTarget</code>) and one with a pending SLA is skipped (<code>SkippedPending</code>), like any other object. An AG on a different SLA is reassigned.</p>
+<div class="tablewrap"><table>
+<thead><tr><th>The host has</th><th>The SLA is assigned to</th></tr></thead>
+<tbody>
+<tr><td>Only AG databases</td><td>The AG(s), not the instance</td></tr>
+<tr><td>No AG databases</td><td>The instance(s), as before</td></tr>
+<tr><td>Databases in and outside an AG</td><td>The AG(s) and the instance(s), so the databases outside the AG are protected too</td></tr>
+</tbody></table></div>
+<ul>
+<li>An AG that several hosts reach (every replica sees it) is assigned once, under the first host that reaches it. Its row lists the hosts and databases in the <code>agInfo</code> column, and its <code>object</code> reads <code>AG: &lt;name&gt;</code>.</li>
+<li>A host whose only AG is assigned through another host gets the status <code>CoveredByAg</code>. It is listed in both CSVs and is not a failure.</li>
+<li>The plan prints, per host, how many databases are in an AG and what will be assigned.</li>
+<li><code>--skip-ag-check</code> turns this off and assigns instances only, as before. It does not apply with <code>--inventory-csv</code> (the inventory has no AG rows) or to filesets.</li>
+</ul>
+
+<h4>Inputs</h4>
+<ul>
+<li><strong>Host CSV</strong> (<code>--host-csv-path</code>): a column named <code>hostname</code>, <code>host</code>, <code>name</code> or <code>sqlhost</code>. Or <code>--hosts</code>. If both are given the CSV wins. <strong>Unlike the other scripts, this CSV is updated in place</strong>, see outputs.</li>
+<li>Names are matched exactly (case-insensitive) on <code>--cluster-name</code>.</li>
+<li>For filesets, the template (<code>--fileset-name</code> or <code>--fileset-template-id</code>) must already exist. Hosts that do not have it get it applied with <code>bulkCreateFilesets</code> (one call per cluster, after confirmation). The template is never created or changed.</li>
+<li>Optional <strong>inventory CSV</strong> (<code>--inventory-csv</code>) written by the PowerShell script. Required columns: <code>inventoryVersion, workload, rowType, host, hostId, clusterId, objectId, templateId, templateName, collectedAt</code>. With <code>--assign both</code> give two files, one SQL and one fileset.</li>
+<li>The SLA: <code>--sla-name</code> or <code>--sla-id</code> for every workload, or per workload with <code>--sql-sla-name</code> / <code>--sql-sla-id</code> and <code>--fileset-sla-name</code> / <code>--fileset-sla-id</code> (they override the shared one for that pass). A workload with no SLA at all is an error. All SLAs are looked up before the first pass, so a wrong name stops the run before anything changes. The target can also be <code>DO_NOT_PROTECT</code> (existing snapshots are retained) or <code>NO_ASSIGNMENT</code>.</li>
+</ul>
+
+<h4>Outputs</h4>
+<div class="tablewrap"><table>
+<thead><tr><th>File</th><th>When</th><th>Content</th></tr></thead>
+<tbody>
+<tr><td class="wrapcode"><code>&lt;prefix&gt;sql_sla_apply-&lt;timestamp&gt;.csv</code> and <code>&lt;prefix&gt;fileset_sla_apply-&lt;timestamp&gt;.csv</code></td><td>One per pass per real run (<code>both</code> writes two). Not written by a dry run.</td><td>Apply CSV. Written first with the starting SLA of every object (status Pending), then rewritten with outcomes.</td></tr>
+<tr><td class="wrapcode"><code>&lt;prefix&gt;&lt;workload&gt;_sla_apply-&lt;timestamp&gt;_checked.csv</code></td><td>Only with <code>--check-apply-csv-status</code>. Overwritten on each check.</td><td>The Apply CSV plus <code>currentPendingSLA</code>, <code>currentEffectiveSLA</code>, <code>checkResult</code>. The original is not changed.</td></tr>
+<tr><td class="wrapcode"><code>&lt;prefix&gt;&lt;workload&gt;_sla_assign_log-&lt;timestamp&gt;.txt</code></td><td>Only with <code>--assign-log</code>.</td><td>Details of every assignment call.</td></tr>
+<tr><td class="wrapcode"><code>&lt;prefix&gt;sql_debug_*.csv</code> and <code>sql_debug_raw-*.json</code></td><td>Only with <code>--debug</code>.</td><td>All SQL hosts RSC returns, with and without the cluster filter, and how each listed host matched. Read-only.</td></tr>
+<tr><td class="wrapcode"><strong>Your host CSV, in place</strong></td><td>A real run. A dry run or cancelled run refreshes only <code>rbsState</code>.</td><td>Three columns are always added or updated: <code>executed_sql</code> and <code>executed_fileset</code> (last status and time, for example <code>Assigned 2026-11-17 14:05</code>) and <code>rbsState</code> (state only). A run changes only the executed column of its own workload. The original is kept once as <code>&lt;file&gt;.bak</code>.</td></tr>
+</tbody></table></div>
+<h4>Apply CSV columns</h4>
+<div class="tablewrap"><table>
+<thead><tr><th>Column</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>workload</code>, <code>host</code>, <code>cluster</code></td><td>SQL or Fileset, the host, its cluster.</td></tr>
+<tr><td><code>hostStatus</code></td><td>Host result: Assigned, Partial, Failed, Unconfirmed, Skipped, or a skip status. Pending in the first write.</td></tr>
+<tr><td><code>rbsState</code></td><td>Host RBS connection state as RSC reports it (CONNECTED, DISCONNECTED, BADLY_CONFIGURED, UNAUTHORIZED ...), or <code>unknown</code>.</td></tr>
+<tr><td><code>object</code>, <code>objectId</code></td><td>The SQL instance, Availability Group (<code>AG: &lt;name&gt;</code>) or fileset and its id. Blank for a skipped host.</td></tr>
+<tr><td><code>agInfo</code></td><td>For an Availability Group: the hosts it was reached through and the databases seen. Blank for any other object.</td></tr>
+<tr><td><code>beforeAssignment</code>, <code>beforeSla</code>, <code>beforeSlaId</code>, <code>beforePendingSla</code></td><td>The state before the run.</td></tr>
+<tr><td><code>targetSla</code></td><td>The SLA being assigned.</td></tr>
+<tr><td><code>assignMutation</code>, <code>applyMode</code></td><td>The mutation and mode used.</td></tr>
+<tr><td><code>callGroup</code>, <code>callSec</code></td><td>Which call carried the object and how long it took.</td></tr>
+<tr><td><code>effectiveSec</code></td><td>Seconds until RSC showed the SLA (accurate to one poll interval).</td></tr>
+<tr><td><code>status</code></td><td>Object status, see below.</td></tr>
+<tr><td><code>error</code></td><td>Reason for a failure or a skip.</td></tr>
+</tbody></table></div>
+
+<h4>Step by step</h4>
+<ol>
+<li>Check arguments, read the host list, log in, resolve <code>--cluster-name</code> to one cluster.</li>
+<li>Look up every SLA before anything runs (a wrong name stops the run here).</li>
+<li>For each workload pass (SQL first, then Fileset): find the objects on the listed hosts (live from RSC, or from the inventory CSV).</li>
+<li>Skip what cannot or should not change (see safety). Show the plan with counts and RBS states. A warning lists hosts known not to be CONNECTED. The SLA is still assigned to them, but they do not back up until they reconnect.</li>
+<li>Ask for <code>y</code> or <code>yes</code> (<code>--dry-run</code> stops before this).</li>
+<li>For filesets: apply the template to hosts that lack it (<code>bulkCreateFilesets</code>).</li>
+<li>Write the Apply CSV with the starting state, send the assignments (<code>--apply-mode Bulk</code>: up to <code>--batch-size</code> objects per call, all on the cluster; <code>Single</code>: one call per host). A failed call does not stop the rest.</li>
+<li>Poll (unless <code>--skip-polling</code>): one query per 50 objects, every 30 s by default, up to 3600 s per pass. An object is done when nothing is pending and its effective SLA is the target.</li>
+<li>Rewrite the Apply CSV with outcomes, update the host CSV, print results and the exit code.</li>
+</ol>
+
+<h4>Options</h4>
+<div class="tablewrap"><table>
+<thead><tr><th>Flag</th><th>Default</th><th>What it does</th></tr></thead>
+<tbody>
+<tr class="grouprow"><td colspan="3">Login, scope and hosts</td></tr>
+<tr><td><code>--rsc-service-account-json</code></td><td>required</td><td>Service account JSON.</td></tr>
+<tr><td><code>--cluster-name</code></td><td>required</td><td>The one cluster to work on. Every lookup and assignment is on it.</td></tr>
+<tr><td><code>--assign</code></td><td>required</td><td><code>sqlOnly</code>, <code>filesetOnly</code> or <code>both</code> (any case). Not needed with <code>--check-apply-csv-status</code>.</td></tr>
+<tr><td><code>--hosts HOST ...</code></td><td>none</td><td>Host names. Then no host CSV is updated.</td></tr>
+<tr><td><code>--host-csv-path</code></td><td>none</td><td>Host CSV, updated in place (see outputs).</td></tr>
+<tr><td><code>--fileset-name</code> / <code>--fileset-template-id</code></td><td>none</td><td>Existing template. Required with <code>filesetOnly</code> and <code>both</code>, refused with <code>sqlOnly</code>. Give one, not both.</td></tr>
+<tr><td><code>--host-root</code></td><td>WINDOWS_HOST_ROOT</td><td>WINDOWS_HOST_ROOT or LINUX_HOST_ROOT. Must match where the template was created. Refused with <code>sqlOnly</code> unless it is the default.</td></tr>
+<tr class="grouprow"><td colspan="3">SLA</td></tr>
+<tr><td><code>--sla-name</code> / <code>--sla-id</code></td><td>none</td><td>SLA for every workload in the run. Name can be <code>DO_NOT_PROTECT</code> or <code>NO_ASSIGNMENT</code>. Give name or id, not both.</td></tr>
+<tr><td><code>--sql-sla-name</code> / <code>--sql-sla-id</code></td><td>none</td><td>SLA for the SQL pass only. Overrides the shared SLA. Only valid when <code>--assign</code> includes SQL.</td></tr>
+<tr><td><code>--fileset-sla-name</code> / <code>--fileset-sla-id</code></td><td>none</td><td>SLA for the fileset pass only. Overrides the shared SLA. Only valid when <code>--assign</code> includes filesets.</td></tr>
+<tr class="grouprow"><td colspan="3">Applying and polling</td></tr>
+<tr><td><code>--assign-mutation</code></td><td>AssignSla</td><td><code>AssignSla</code> or <code>AssignSlasForSnappableHierarchies</code>.</td></tr>
+<tr><td><code>--apply-mode</code></td><td>Bulk</td><td><code>Bulk</code> (up to <code>--batch-size</code> objects per call) or <code>Single</code> (one call per host).</td></tr>
+<tr><td><code>--batch-size</code></td><td>50</td><td>Maximum objects per call with Bulk.</td></tr>
+<tr><td><code>--poll-interval-sec</code></td><td>30</td><td>Seconds between polls.</td></tr>
+<tr><td><code>--timeout-sec</code></td><td>3600</td><td>Maximum seconds to wait for the SLA to show, counted per pass (so <code>both</code> can wait up to twice as long).</td></tr>
+<tr><td><code>--skip-polling</code> (alias <code>--no-wait</code>)</td><td>off</td><td>Submit and exit. Objects are recorded as Submitted. A rerun skips any still pending.</td></tr>
+<tr><td><code>--recheck-fileset-ids</code></td><td>off</td><td>After applying the template, look each host up again instead of using the returned fileset ids. Only with filesets.</td></tr>
+<tr class="grouprow"><td colspan="3">Inventory CSV</td></tr>
+<tr><td><code>--inventory-csv CSV ...</code></td><td>none</td><td>Inventory from the PowerShell script, instead of searching RSC. Two files with <code>both</code>, in either order.</td></tr>
+<tr><td><code>--inventory-max-age-hours</code></td><td>24</td><td>Warn if the inventory file is older than this.</td></tr>
+<tr class="grouprow"><td colspan="3">Checking, output, safety</td></tr>
+<tr><td><code>--check-apply-csv-status APPLY_CSV</code></td><td>none</td><td>Read-only. Look up each object's current SLA and write the <code>_checked</code> CSV. Needs only the service account JSON.</td></tr>
+<tr><td><code>--assign-log</code></td><td>off</td><td>Write the details of every assignment call to a text file.</td></tr>
+<tr><td><code>--csv-output-prefix</code></td><td>./rubrik_</td><td>Folder and prefix for output files. The folder must exist.</td></tr>
+<tr><td><code>--skip-ag-check</code></td><td>off</td><td>SQL pass only. Do not look for Availability Groups: assign instances only, as before. Not used with <code>--inventory-csv</code>.</td></tr>
+<tr><td><code>--debug</code></td><td>off</td><td>SQL pass only. Writes the SQL hosts RSC returns to files, then continues. Add <code>--dry-run</code> to look without changing anything.</td></tr>
+<tr><td><code>--verify-ssl</code></td><td>off</td><td>Verify the TLS certificate.</td></tr>
+<tr><td><code>--dry-run</code></td><td>off</td><td>Show the plan, change no SLA, write no Apply CSV. Refreshes the host CSV <code>rbsState</code> column.</td></tr>
+<tr><td><code>--skip-confirm</code></td><td>off</td><td>Skip the <code>y</code>/<code>yes</code> prompt.</td></tr>
+</tbody></table></div>
+
+<h4>Safety behaviors</h4>
+<ul>
+<li><strong>Dry run</strong>: plan only. No SLA changes, no Apply CSV, exit 0 (it does refresh <code>rbsState</code> in the host CSV).</li>
+<li><strong>Confirmation</strong>: <code>y</code> or <code>yes</code> in any case. Anything else cancels with no changes.</li>
+<li><strong>Skipped, not fatal</strong> (the rest are applied, and the exit code is 1 if any host was skipped): host not found by exact name on the cluster; more than one host with the name; a SQL host with no SQL instances (for example a cluster node); a fileset host whose cluster does not have exactly one template of that name; a host not in the inventory CSV. Every skip and its reason appears in the plan, the Apply CSV <code>error</code> column and the host CSV cell (<code>Skipped: &lt;reason&gt; &lt;time&gt;</code>).</li>
+<li><strong>Skipped per object</strong>: an object with any pending SLA, and an object whose effective SLA is already the target. A rerun is therefore safe.</li>
+<li><strong>Never changed</strong>: the fileset template; nothing is ever reverted, including after Ctrl+C. If every listed host is skipped, nothing is assigned.</li>
+<li>If the fileset template does not exist, the pass stops and every host cell reads <code>Not run: &lt;reason&gt;</code>.</li>
+</ul>
+
+<h4>Batching, timeouts and not confirmed</h4>
+<ul>
+<li>Bulk mode sends up to 50 objects per call (<code>--batch-size</code>). The script has no pause between calls and no special gateway-timeout class: a call that raises (for example an HTTP 4xx or 5xx reply) is recorded as <code>CallFailed</code> with the error text, and the other calls carry on. Rerun: <code>AlreadyOnTarget</code> and <code>SkippedPending</code> protect objects that were already handled.</li>
+<li><strong>Timeout</strong> is a polling result, not a failed call: RSC accepted the assignment but did not show the SLA within <code>--timeout-sec</code>. It may still apply. A host whose objects all timed out is <code>Unconfirmed</code>, not Failed. Use <code>--check-apply-csv-status</code> to see where each object is now.</li>
+<li>If you press Ctrl+C while polling, the Apply CSV still shows the starting state (every object Pending) even for assignments RSC already accepted. Run <code>--check-apply-csv-status</code>.</li>
+</ul>
+
+<h4>Status values (Apply CSV)</h4>
+<div class="tablewrap"><table>
+<thead><tr><th>Status</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>Applied</code></td><td>SLA assigned and RSC shows it.</td></tr>
+<tr><td><code>Submitted</code></td><td>Call accepted, not checked (<code>--skip-polling</code>).</td></tr>
+<tr><td><code>AlreadyOnTarget</code></td><td>Effective SLA was already the target. Skipped.</td></tr>
+<tr><td><code>SkippedPending</code></td><td>An SLA was already pending. Skipped. Rerun later.</td></tr>
+<tr><td><code>CallFailed</code></td><td>The assignment call failed. See the <code>error</code> column.</td></tr>
+<tr><td><code>Timeout</code></td><td>Call accepted, SLA not shown within <code>--timeout-sec</code>. It may still apply.</td></tr>
+<tr><td><code>NotAttempted</code></td><td>The run stopped before this object was sent.</td></tr>
+<tr><td><code>TemplateFailed</code></td><td>The fileset template could not be applied to the host.</td></tr>
+<tr><td><code>SkippedNotFound</code></td><td>Host not found by exact name on the cluster.</td></tr>
+<tr><td><code>SkippedNoInstances</code></td><td>SQL host with no SQL instances.</td></tr>
+<tr><td><code>SkippedAmbiguous</code></td><td>More than one host has the name.</td></tr>
+<tr><td><code>SkippedNoTemplate</code></td><td>Fileset template missing or not unique on the host's cluster.</td></tr>
+<tr><td><code>NotInInventory</code></td><td>Host is not in the <code>--inventory-csv</code>.</td></tr>
+<tr><td><code>CoveredByAg</code></td><td>SQL host whose only Availability Group(s) are assigned through another host in this run. Not a failure.</td></tr>
+</tbody></table></div>
+<p><strong>checkResult</strong> (from <code>--check-apply-csv-status</code>): <code>Effective on target</code>, <code>Pending</code>, <code>Different SLA</code> (compared with <code>targetSla</code>), <code>Not found</code> (RSC no longer returns the object), <code>Lookup failed</code>. Rows with no object are left blank. <strong>Host status</strong> in the summary: Assigned, Partial, Failed, Unconfirmed, Skipped.</p>
+
+<h4>Exit codes</h4>
+<div class="tablewrap"><table>
+<thead><tr><th>Code</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>0</td><td>Everything applied. Also a dry run (even if hosts would be skipped) and a cancelled run.</td></tr>
+<tr><td>1</td><td>A call failed, timed out, was not attempted, a template could not be applied, or any host was skipped. With <code>--assign both</code>, 1 if either pass had a problem. With <code>--check-apply-csv-status</code>, 1 only if a lookup failed.</td></tr>
+<tr><td>130</td><td>Ctrl+C. Nothing is reverted.</td></tr>
+</tbody></table></div>
+
+<div class="know"><h4>Things to know</h4><ul>
+<li>This script <strong>does modify your host CSV</strong> (three columns; a <code>.bak</code> copy is kept once). Use <code>--hosts</code> if you do not want that.</li>
+<li>With <code>both</code>, one host list serves both passes, so a SQL-only host is skipped (with the reason) in the fileset pass and the reverse. The exit code is then 1.</li>
+<li>Applying a real SLA never reverts. The dry run is your only preview.</li>
+<li>SQL and filesets usually need different SLAs. With <code>both</code>, use <code>--sql-sla-name</code> and <code>--fileset-sla-name</code>.</li>
+<li>Hosts not found? Run <code>--debug --dry-run</code>. A short name versus a full domain name is the usual cause.</li>
+<li>With <code>--skip-polling</code> rows say Submitted. Rerun later or use <code>--check-apply-csv-status</code>.</li>
+<li>The Apply CSV is written twice per pass and not in between.</li>
+</ul></div>
+
+<!-- ======================================================= -->
+<h3 id="d-del">4. delete_fileset_host.py</h3>
+
+<h4>What it does</h4>
+<p>Lists the Windows and Linux hosts and filesets in RSC, and deletes filesets and then hosts from a CSV. Filesets are deleted through RSC (<code>bulkDeleteFileset</code>) with their snapshots expired immediately by default. Hosts are then deleted through RSC (<code>bulkDeleteHost</code>, by RSC host id) by default, or through the CDM REST API of one cluster (<code>POST /v1/host/bulk-delete</code>) with <code>--cdm-api</code>, which needs <code>--cluster-name</code>.</p>
+<p>Three kinds of run: <strong>1.</strong> no <code>--csv-path</code>, no <code>--sla</code>: list every host and fileset (all clusters). <strong>2.</strong> <code>--sla &lt;name&gt;</code>: the same listing limited to filesets whose effective SLA name matches (exact, case-insensitive, an inherited SLA counts) and the hosts that own them. <strong>3.</strong> <code>--csv-path &lt;file&gt;</code>: delete what is in the CSV.</p>
+
+<h4>Inputs</h4>
+<ul>
+<li>For runs 1 and 2: only the service account JSON.</li>
+<li>For run 3: <code>--csv-path</code>, a CSV from a listing run (or a previous deletion status CSV). It needs a <code>hostId</code> column and, for filesets, a <code>filesetId</code> column. Hosts and filesets are matched by id, never by name. Rows without a hostId are ignored. The file is not modified. Review it first and delete the rows you want to keep.</li>
+</ul>
+
+<h4>Outputs</h4>
+<div class="tablewrap"><table>
+<thead><tr><th>File</th><th>When</th><th>Columns</th></tr></thead>
+<tbody>
+<tr><td class="wrapcode"><code>&lt;prefix&gt;host_fileset_inventory-&lt;time&gt;.csv</code>, <code>windows_...</code> or <code>linux_...</code> with <code>--windows-only</code> / <code>--linux-only</code>; with <code>--sla</code>: <code>..._fileset_inventory_sla_&lt;SLA&gt;-&lt;time&gt;.csv</code></td><td>Listing runs. One row per fileset, and one row for a host with no filesets.</td><td><code>host, osType, cluster, connectivity, filesetName, filesetId, filesetTemplate, effectiveSla, hostId, clusterId</code></td></tr>
+<tr><td class="wrapcode"><code>&lt;prefix&gt;delete_fileset_host_status-&lt;time&gt;.csv</code></td><td>Deletion runs, also with <code>--dry-run</code> (what would be done).</td><td><code>host, osType, cluster, filesetName, filesetId, effectiveSla, filesetStatus, finalFileset, filesetDetail, hostStatus, finalHost, hostDetail, hostId, cdmHostId, clusterId</code></td></tr>
+</tbody></table></div>
+<p class="small">Default prefix <code>./rubrik_</code> (<code>--csv-output-prefix</code>). The status CSV can itself be passed to <code>--csv-path</code> to retry what is left.</p>
+
+<h4>Step by step (deletion run)</h4>
+<ol>
+<li>Read the CSV. Read the Windows and Linux inventory fresh from RSC (always both, so every host in the CSV is found). Print how many hosts and filesets are in the CSV, still in RSC, and already gone.</li>
+<li>Show the plan, write the status CSV. Ask for <code>y</code> or <code>yes</code> (<code>--dry-run</code> stops here, exit 0).</li>
+<li><strong>Delete the filesets</strong> in the CSV through RSC, <code>--batch-size</code> per call, one call at a time, waiting <code>--batch-delay-sec</code> between calls. By default snapshots are expired immediately. <code>--relic-snapshots</code> keeps them as relics in Unmanaged Objects.</li>
+<li>Read the inventory again (a snapshot, or a wait with <code>--wait-for-filesets-sec</code>, checking every 30 s) to see which filesets RSC has removed.</li>
+<li><strong>Delete the hosts</strong>, <code>--batch-size</code> per call, through RSC (default) or the CDM cluster (<code>--cdm-api</code>). A host is deleted only when it has no filesets left in RSC.</li>
+<li>Read the host list again (RSC, or the CDM host list) to confirm each host is gone. The reply of the delete call is not trusted. Write the status CSV and print a summary.</li>
+</ol>
+
+<h4>Options</h4>
+<div class="tablewrap"><table>
+<thead><tr><th>Flag</th><th>Default</th><th>What it does</th></tr></thead>
+<tbody>
+<tr class="grouprow"><td colspan="3">Login and scope</td></tr>
+<tr><td><code>--rsc-service-account-json</code></td><td>required</td><td>Service account JSON. With <code>--cdm-api</code> the same file logs in to the node.</td></tr>
+<tr><td><code>--cluster-name</code> (alias <code>--clusterName</code>)</td><td>none</td><td>Optional for the default RSC host delete: without it hosts on any cluster are deleted, with it only that cluster (a host on another cluster is skipped). Required with <code>--cdm-api</code>. Not used by the listing runs or the fileset delete.</td></tr>
+<tr><td><code>--cdm-api</code></td><td>off</td><td>Delete the hosts through the CDM REST API of <code>--cluster-name</code>. Filesets are still deleted through RSC. Ignored with <code>--do-only-delete-fileset</code>.</td></tr>
+<tr><td><code>--cdm-cluster-address</code></td><td>none</td><td>With <code>--cdm-api</code>: the node to use. Without it the address is read from RSC.</td></tr>
+<tr class="grouprow"><td colspan="3">Listing runs</td></tr>
+<tr><td><code>--sla</code></td><td>none</td><td>Limit the listing to filesets with this effective SLA name, and their hosts. Cannot be combined with <code>--csv-path</code>.</td></tr>
+<tr><td><code>--windows-only</code> / <code>--linux-only</code></td><td>off</td><td>List one OS only. Not allowed together, nor with <code>--csv-path</code>.</td></tr>
+<tr class="grouprow"><td colspan="3">Deletion run</td></tr>
+<tr><td><code>--csv-path</code></td><td>none</td><td>The CSV to delete from. Without it the script only lists.</td></tr>
+<tr><td><code>--relic-snapshots</code></td><td>off</td><td>Keep the deleted filesets' snapshots as relics (<code>preserveSnapshots=true</code>). Default: expired immediately. Needs <code>--csv-path</code>.</td></tr>
+<tr><td><code>--do-only-delete-fileset</code></td><td>off</td><td>Delete the filesets only. No host deletion, no <code>--cluster-name</code> needed.</td></tr>
+<tr><td><code>--do-only-delete-host</code></td><td>off</td><td>Delete only the hosts that have no filesets left in RSC. Not combinable with the other <code>--do-only</code> flag.</td></tr>
+<tr><td><code>--wait-for-filesets-sec</code></td><td>0</td><td>After the fileset step, re-read the inventory every 30 s for up to this many seconds until the submitted filesets are gone. 0 means read once and skip hosts whose filesets are still listed.</td></tr>
+<tr class="grouprow"><td colspan="3">Batching, timeouts, output, safety</td></tr>
+<tr><td><code>--batch-size</code></td><td>10</td><td>Filesets (or hosts) per call.</td></tr>
+<tr><td><code>--batch-delay-sec</code></td><td>60</td><td>Seconds before each call after the first, within each step. 0 means none.</td></tr>
+<tr><td><code>--timeout-sec</code></td><td>900</td><td>Seconds to wait for each delete call (RSC for filesets, the cluster for CDM host deletes).</td></tr>
+<tr><td><code>--csv-output-prefix</code></td><td>./rubrik_</td><td>Folder and prefix for output CSVs. The folder must exist.</td></tr>
+<tr><td><code>--verify-ssl</code></td><td>off</td><td>Verify the TLS certificate.</td></tr>
+<tr><td><code>--dry-run</code></td><td>off</td><td>Show the plan and write the status CSV. Delete nothing. With <code>--cdm-api</code> the cluster is logged in to and read.</td></tr>
+<tr><td><code>--skip-confirm</code></td><td>off</td><td>Skip the <code>y</code>/<code>yes</code> prompt.</td></tr>
+</tbody></table></div>
+
+<h4>Safety behaviors</h4>
+<ul>
+<li><strong>Dry run</strong> before the real run. The plan shows how many filesets and hosts will be deleted and how snapshots are handled (<code>EXPIRED IMMEDIATELY</code> or <code>KEPT as relics</code>).</li>
+<li><strong>Confirmation</strong>: prints "This DELETES N fileset(s) and N host(s). It cannot be undone." and needs <code>y</code> or <code>yes</code>. Anything else aborts, nothing deleted, exit 0.</li>
+<li><strong>Only what is in the CSV</strong> is ever deleted. A fileset or host already gone from RSC is reported <code>Already gone</code>.</li>
+<li><strong>A host is skipped</strong> (reason in the status CSV) when: it still has a fileset that is not in the CSV; a fileset from the CSV is still in RSC (deletion not finished or failed); it is on a different cluster than <code>--cluster-name</code> (when given); or, with <code>--cdm-api</code>, it is not found or found more than once on the CDM cluster.</li>
+<li>Argument guards: <code>--do-only-*</code> and <code>--relic-snapshots</code> need <code>--csv-path</code>; <code>--cdm-api</code> needs <code>--cluster-name</code>; <code>--cdm-cluster-address</code> needs <code>--cdm-api</code>.</li>
+</ul>
+
+<h4>Batching, timeouts and not confirmed</h4>
+<ul>
+<li>Calls run one at a time: wait for the reply, then <code>--batch-delay-sec</code> (60 s) before the next. Each call waits up to 900 s.</li>
+<li>A gateway timeout from RSC or the cluster (HTTP 502, 503, 504, or a GraphQL error with one of those codes, about 300 s) is <strong>not a failure</strong>. The deletes are marked <code>Delete not confirmed</code>. The fresh read afterward shows what really happened. Rerun the same command to retry what is left.</li>
+<li>Fileset deletion is asynchronous in RSC. Right after the call the filesets may still be listed, so their hosts are skipped. Wait and rerun with <code>--do-only-delete-host</code>, or use <code>--wait-for-filesets-sec</code>.</li>
+</ul>
+
+<h4>Status values</h4>
+<div class="tablewrap"><table>
+<thead><tr><th>Value</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>To be deleted</code></td><td>Planned (dry-run status).</td></tr>
+<tr><td><code>Delete submitted</code></td><td>RSC (or the cluster) accepted the request. It deletes in the background.</td></tr>
+<tr><td><code>Delete not confirmed</code></td><td>Gateway timeout or similar: result not known. Check <code>finalFileset</code> / <code>finalHost</code>.</td></tr>
+<tr><td><code>Delete failed</code></td><td>The call failed. The reason is in the detail column.</td></tr>
+<tr><td><code>Deleted</code></td><td>The fresh read shows the object is gone.</td></tr>
+<tr><td><code>Already gone</code></td><td>Not in RSC when the run started.</td></tr>
+<tr><td><code>Skipped</code></td><td>Host not deleted, with the reason in <code>hostDetail</code>.</td></tr>
+<tr><td><code>Not run (--do-only-...)</code></td><td>That step was turned off.</td></tr>
+<tr><td><code>Interrupted (not confirmed)</code></td><td>Ctrl+C before the call was sent.</td></tr>
+<tr><td><code>finalFileset</code> / <code>finalHost</code></td><td><code>Gone</code> or <code>Still present</code> from the fresh read.</td></tr>
+</tbody></table></div>
+
+<h4>Exit codes</h4>
+<div class="tablewrap"><table>
+<thead><tr><th>Code</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>0</td><td>Listing run done, dry run done, aborted at the prompt, or a deletion run with nothing left to attend to.</td></tr>
+<tr><td>1</td><td>Anything was skipped, failed, not confirmed, submitted but not yet gone, or still present. Also argument errors.</td></tr>
+<tr><td>130</td><td>Ctrl+C. Anything marked Interrupted (not confirmed) was not sent. A call already sent may still complete.</td></tr>
+</tbody></table></div>
+
+<div class="know"><h4>Things to know</h4><ul>
+<li>The CSV is not modified. The listing CSV is your edit list: delete the rows you want to keep.</li>
+<li>Hosts and filesets are matched by id, so a renamed host is still found.</li>
+<li>Hosts that still own filesets that are not in the CSV are skipped. Add those filesets to the CSV (or delete them another way) if you want the host gone.</li>
+<li>Deletion in RSC is asynchronous. If hosts were skipped because their filesets were still listed, rerun later with <code>--do-only-delete-host</code>, or use <code>--wait-for-filesets-sec</code> next time.</li>
+<li>Default behavior expires the snapshots at once and leaves no relics. Use <code>--relic-snapshots</code> only if you want relics to clean up later with <code>get-delete-relics.py</code>.</li>
+<li>CDM host deletion: the reply of <code>POST /v1/host/bulk-delete</code> was not captured, so any 2xx answer counts as accepted and the re-read of the host list decides whether the host is gone.</li>
+<li><code>--cluster-name</code> is ignored by the listing runs, which cover every cluster.</li>
+</ul></div>
+
+<!-- ======================================================= -->
+<h3 id="d-relic">5. get-delete-relics.py</h3>
+
+<h4>What it does</h4>
+<p>Lists the snapshots of relic objects (Unmanaged Objects, status RELIC) with their source expiry date, and deletes the snapshots listed in a CSV. A relic is an object that was deleted or unprotected while its snapshots were kept. Snapshots with no expiration date (<code>FOREVER</code>) never expire on their own, so they are the ones that need cleaning up. Two kinds of run: no <code>--csv-path</code> writes the listing CSV and stops; <code>--csv-path</code> deletes the snapshots in that CSV.</p>
+
+<h4>Inputs</h4>
+<ul>
+<li>Listing run: only the service account JSON. It reads every relic of every object type (Windows and Linux filesets, NAS filesets, volume groups, SAP HANA and so on) on every CDM cluster, or one cluster with <code>--cluster</code>.</li>
+<li>Deletion run: <code>--csv-path</code>, a CSV from a listing run. It needs the columns <code>clusterId</code>, <code>objectId</code> and <code>snapshotId</code>. Rows without a <code>snapshotId</code> are ignored. The file is not modified. The CSV is a list of what you chose, not a source of truth: everything is read again from RSC.</li>
+</ul>
+
+<h4>Outputs</h4>
+<div class="tablewrap"><table>
+<thead><tr><th>File</th><th>When</th></tr></thead>
+<tbody>
+<tr><td class="wrapcode"><code>&lt;prefix&gt;relic_snapshots-&lt;time&gt;.csv</code></td><td>Listing run. One row per snapshot, and one row for a relic with no snapshots.</td></tr>
+<tr><td class="wrapcode"><code>&lt;prefix&gt;relic_snapshots_forever-&lt;time&gt;.csv</code></td><td>Listing run with <code>--forever-expiration</code>: only FOREVER and UNKNOWN rows.</td></tr>
+<tr><td class="wrapcode"><code>&lt;prefix&gt;relic_snapshots_delete_status-&lt;time&gt;.csv</code></td><td>Deletion run, also with <code>--dry-run</code>. The inventory columns plus <code>deleteStatus</code>, <code>deleteDetail</code>, <code>finalStatus</code>.</td></tr>
+</tbody></table></div>
+<h4>Inventory CSV columns</h4>
+<div class="tablewrap"><table>
+<thead><tr><th>Column</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>cluster</code>, <code>clusterId</code></td><td>The cluster the relic is on.</td></tr>
+<tr><td><code>objectName</code>, <code>objectType</code>, <code>location</code></td><td>The relic: name, type (for example WINDOWS_FILESET), and where it was (fileset path or host).</td></tr>
+<tr><td><code>objectId</code>, <code>workloadId</code></td><td>Ids of the relic. The snapshot list is read with the workloadId.</td></tr>
+<tr><td><code>objectStatus</code></td><td>RELIC.</td></tr>
+<tr><td><code>snapshotId</code>, <code>snapshotDate</code></td><td>The snapshot to delete and when it was taken.</td></tr>
+<tr><td><code>sourceExpiry</code></td><td>Expiration date on the source cluster. <code>FOREVER</code> when it has none (a null expiration time). <code>UNKNOWN</code> when RSC returned no retention for the copy on the cluster (for example a snapshot that now exists only as an archive or replica copy). UNKNOWN is not FOREVER.</td></tr>
+<tr><td><code>customRetention</code>, <code>onDemand</code></td><td>Yes or No.</td></tr>
+<tr><td><code>retentionLock</code></td><td><code>NO_MODE</code>, or the lock mode (GOVERNANCE, COMPLIANCE ...) at any location of the snapshot.</td></tr>
+<tr><td><code>legalHold</code></td><td>Yes when on legal hold at any location.</td></tr>
+<tr><td><code>pendingDeletion</code></td><td>Yes when a deletion is already pending.</td></tr>
+<tr><td><code>deleteEligible</code>, <code>skipReason</code></td><td><code>No</code>, with the reason, for a snapshot that is retention locked, on legal hold, already being deleted, or whose expiry is UNKNOWN. These rows stay in the CSV and are never deleted.</td></tr>
+<tr><td><code>otherLocations</code></td><td>The archival and replica copies of the snapshot, with their expiry.</td></tr>
+</tbody></table></div>
+
+<h4>Step by step (deletion run)</h4>
+<ol>
+<li>Read the CSV (needs <code>clusterId</code>, <code>objectId</code>, <code>snapshotId</code>).</li>
+<li>Read RSC again, relic by relic, with retention. Give each snapshot a status:
+  <ul>
+  <li><strong>To be deleted</strong>: still listed under a relic, and not locked, not on legal hold, not already being deleted, expiry known.</li>
+  <li><strong>Already gone</strong>: the snapshot or the whole relic is no longer in RSC.</li>
+  <li><strong>Skipped</strong>: the relic is no longer a relic (for example protected again), the object could not be read, or the snapshot is retention locked, on legal hold, already being deleted or has UNKNOWN expiry.</li>
+  </ul></li>
+<li>Show the plan: snapshots in the CSV, still in RSC, to delete (with how many have no expiry), calls, pause, wait per call, and the skipped ones grouped by reason. Write the status CSV. Ask for <code>y</code> or <code>yes</code> (<code>--dry-run</code> stops here, exit 0).</li>
+<li>Delete (<code>deleteSnapshots</code>, from the local copy on the cluster the relic is on), <code>--batch-size</code> snapshots per call, all on one cluster per call, one call at a time, <code>--batch-delay-sec</code> between calls.</li>
+<li>Read the snapshots of the touched relics again and set <code>finalStatus</code> to <code>Gone</code> or <code>Still listed</code>.</li>
+<li>Write the status CSV and print a summary.</li>
+</ol>
+
+<h4>Options</h4>
+<div class="tablewrap"><table>
+<thead><tr><th>Flag</th><th>Default</th><th>What it does</th></tr></thead>
+<tbody>
+<tr class="grouprow"><td colspan="3">Login and listing run</td></tr>
+<tr><td><code>--rsc-service-account-json</code></td><td>required</td><td>Service account JSON.</td></tr>
+<tr><td><code>--cluster</code> (aliases <code>--cluster-name</code>, <code>--clusterName</code>)</td><td>all clusters</td><td>Listing run only: read only this CDM cluster, by exact name (case-insensitive) or id. Nothing is read from the others. Not allowed with <code>--csv-path</code>.</td></tr>
+<tr><td><code>--forever-expiration</code></td><td>off</td><td>Listing run only: write only snapshots with no expiry (FOREVER) and those whose expiry could not be read (UNKNOWN). UNKNOWN ones are marked <code>deleteEligible No</code>. Not allowed with <code>--csv-path</code>.</td></tr>
+<tr class="grouprow"><td colspan="3">Deletion run</td></tr>
+<tr><td><code>--csv-path</code></td><td>none</td><td>The CSV to delete from. Without it the script only writes a listing CSV.</td></tr>
+<tr><td><code>--batch-size</code></td><td>5</td><td>Snapshots per delete call (all on one cluster).</td></tr>
+<tr><td><code>--batch-delay-sec</code></td><td>30</td><td>Seconds before each delete call after the first. 0 means none.</td></tr>
+<tr><td><code>--timeout-sec</code></td><td>900</td><td>Seconds to wait for each delete call.</td></tr>
+<tr class="grouprow"><td colspan="3">Output and safety</td></tr>
+<tr><td><code>--csv-output-prefix</code></td><td>./rubrik_</td><td>Folder and prefix for output CSVs. The folder must exist.</td></tr>
+<tr><td><code>--verify-ssl</code></td><td>off</td><td>Verify the TLS certificate.</td></tr>
+<tr><td><code>--dry-run</code></td><td>off</td><td>With <code>--csv-path</code>: read RSC again, show the plan, write the status CSV, delete nothing. Has no effect without <code>--csv-path</code> (a note is printed).</td></tr>
+<tr><td><code>--skip-confirm</code></td><td>off</td><td>Skip the <code>y</code>/<code>yes</code> prompt (only applies with <code>--csv-path</code>).</td></tr>
+</tbody></table></div>
+
+<h4>Safety behaviors</h4>
+<ul>
+<li><strong>Dry run</strong> before the real run. It reads RSC again, so the plan reflects what is there now.</li>
+<li><strong>Confirmation</strong>: "This DELETES N snapshot(s) from N relic object(s). It cannot be undone." Needs <code>y</code> or <code>yes</code>; anything else aborts, exit 0.</li>
+<li><strong>Never deleted</strong>, even if they are in the CSV: snapshots that are retention locked, on legal hold, already pending deletion, or with UNKNOWN expiry.</li>
+<li>A snapshot is never deleted without a fresh read showing it is still under a relic and not protected. Only the snapshots in the CSV are touched, and only the local copy on the cluster. Archival and replica copies are not targeted.</li>
+<li><strong>FOREVER vs UNKNOWN</strong>: a null expiration time is read as FOREVER (this was not checked against a snapshot known to be kept forever). An expiry that cannot be read is UNKNOWN. In one captured run of 4 clusters, 64 of 636 relic snapshots were UNKNOWN, all with only an archive or replica copy.</li>
+</ul>
+
+<h4>Batching, timeouts and not confirmed</h4>
+<ul>
+<li>One call at a time, 5 snapshots per call, 30 s between calls, 900 s wait per call by default.</li>
+<li>A gateway timeout (HTTP 502, 503, 504 or a GraphQL error with one of those codes, about 300 s) is not a failure. The deletes are marked <code>Delete not confirmed</code>, and the read afterward shows what happened. Rerun the same command to retry what is left.</li>
+<li>The reply of <code>deleteSnapshots</code> is empty (null), so it cannot show success. The final read does.</li>
+</ul>
+
+<h4>Status values</h4>
+<div class="tablewrap"><table>
+<thead><tr><th>Column</th><th>Value</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>deleteStatus</code></td><td><code>To be deleted</code></td><td>Planned.</td></tr>
+<tr><td></td><td><code>Delete submitted</code></td><td>RSC accepted the request. It deletes in the background.</td></tr>
+<tr><td></td><td><code>Delete not confirmed</code></td><td>Gateway timeout: result not known. Check <code>finalStatus</code> and rerun.</td></tr>
+<tr><td></td><td><code>Delete failed</code></td><td>The call failed. See <code>deleteDetail</code>.</td></tr>
+<tr><td></td><td><code>Deleted</code></td><td>The final read shows the snapshot is gone.</td></tr>
+<tr><td></td><td><code>Already gone</code></td><td>The snapshot, or the relic, is no longer in RSC.</td></tr>
+<tr><td></td><td><code>Skipped</code></td><td>Not deleted, with the reason in <code>deleteDetail</code>.</td></tr>
+<tr><td></td><td><code>Interrupted (not sent)</code></td><td>Ctrl+C before the call was sent.</td></tr>
+<tr><td><code>finalStatus</code></td><td><code>Gone</code>, <code>Still listed</code>, <code>Final check failed</code></td><td>From the fresh read after the calls. Still listed is normal right after the calls: deletion is asynchronous.</td></tr>
+</tbody></table></div>
+
+<h4>Exit codes</h4>
+<div class="tablewrap"><table>
+<thead><tr><th>Code</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>0</td><td>Listing run finished with every cluster read, dry run, aborted at the prompt, nothing to delete, or a deletion run where no call failed. Skipped and still-listed snapshots are in the summary but do not change the code.</td></tr>
+<tr><td>1</td><td>A delete call failed, is not confirmed, or was interrupted before it was sent; a listing run could not read one or more clusters; or an argument error.</td></tr>
+<tr><td>130</td><td>Ctrl+C.</td></tr>
+</tbody></table></div>
+
+<div class="know"><h4>Things to know</h4><ul>
+<li>The CSV is not modified. Edit it to keep only the snapshots you want deleted.</li>
+<li>UNKNOWN expiry rows are listed (and included by <code>--forever-expiration</code>) but never deleted. Their only copy is an archive or replica copy, which this script does not delete.</li>
+<li>Deletion in RSC is asynchronous. Right after the calls some snapshots may still be listed. Rerun the same command later and they show as <code>Already gone</code>.</li>
+<li>Relics only exist for filesets if <code>delete_fileset_host.py</code> was run with <code>--relic-snapshots</code> (or the object was deleted or unprotected another way with snapshots kept).</li>
+<li>If a listing run could not read a cluster it prints "Could not read: ..." and exits 1. Rerun for those with <code>--cluster</code>.</li>
+<li>The queries and the <code>deleteSnapshots</code> call follow an RSC UI capture (Snapshot Management for a Windows relic, a Linux fileset and the cluster list).</li>
+</ul></div>
+
+<h2 id="trouble">Troubleshooting</h2>
+<div class="tablewrap"><table>
+<thead><tr><th>Symptom</th><th>Likely cause</th><th>What to do</th></tr></thead>
+<tbody>
+<tr><td><code>error: unrecognized arguments</code> after a template name</td><td>The name has a space and the quotes are curly (copied from a document).</td><td>Retype with straight quotes: <code>--fileset-name 'Windows File Share'</code>.</td></tr>
+<tr><td>Add, fileset or delete call shows "NOT CONFIRMED" or "not confirmed (timed out)" (gateway 504 after about 300 s)</td><td>RSC answered with its own gateway timeout. The work may still finish. It is not a failure.</td><td>Do not assume failure. Look at the final columns of the status CSV (<code>finalHostState</code>, <code>finalRbsState</code>, <code>finalFileset</code>, <code>finalHost</code> or <code>finalStatus</code>), then rerun the same command. For adds use <code>--monitor-status</code>. Use a smaller <code>--batch-size</code>.</td></tr>
+<tr><td>Hosts show <code>Add submitted</code>, certificate and fileset <code>Not done</code></td><td>Registration is asynchronous and RSC did not list the hosts with ids.</td><td>Rerun later: hosts that registered then get their certificate update and fileset. A host that never appears usually has no Rubrik Backup Service running or cannot be reached from the cluster.</td></tr>
+<tr><td>A registered host looks "Not registered" again</td><td>It is registered under the other host root, or its name differs (short name versus full domain name).</td><td>Use the right <code>--host-root</code>. List hosts as RSC names them.</td></tr>
+<tr><td>Host on a different cluster is registered to this cluster too</td><td>By design: a host can be registered to more than one cluster. The plan lists these hosts separately.</td><td>Check the plan in the dry run. With <code>--cdm-api</code> this case is not detected.</td></tr>
+<tr><td>RBS state is not CONNECTED after the run (<code>finalRbsState</code> DISCONNECTED)</td><td>The host replaces its certificate after the update call, which takes time. The final check is a snapshot, not a wait.</td><td>Rerun later, or use <code>--monitor-status</code>. To force a refresh on listed hosts use <code>--do-only-update-rbs</code> (add <code>--force-rbs-update</code> for CONNECTED ones; try one host first).</td></tr>
+<tr><td><code>set_sla_sql_fileset.py</code> warns that hosts are not CONNECTED</td><td>The host RBS state is not CONNECTED.</td><td>The SLA is still assigned, but the host will not back up until it reconnects. Fix the connection.</td></tr>
+<tr><td><code>SkippedNotFound</code> in the Apply CSV</td><td>No host with that exact name on <code>--cluster-name</code> (short name versus full domain name, or wrong cluster).</td><td>Fix the name. Run with <code>--debug --dry-run</code> to see what RSC returns for SQL hosts with and without the cluster filter.</td></tr>
+<tr><td><code>Timeout</code> or <code>Unconfirmed</code> in the Apply CSV</td><td>RSC accepted the call but did not show the SLA within <code>--timeout-sec</code>.</td><td>Run <code>--check-apply-csv-status</code> on the Apply CSV. Use a longer <code>--timeout-sec</code> next time.</td></tr>
+<tr><td><code>SkippedPending</code></td><td>An SLA assignment was already in flight on the object.</td><td>Rerun once the pending SLA has finished.</td></tr>
+<tr><td>Host skipped in <code>delete_fileset_host.py</code>: "has N fileset(s) that are not in the CSV"</td><td>Only the filesets in the CSV are ever deleted, and a host with other filesets is kept.</td><td>Add those filesets to the CSV (from a fresh listing run) if you really want them gone, or leave the host.</td></tr>
+<tr><td>Host skipped: "fileset(s) from the CSV are still in RSC"</td><td>Fileset deletion is asynchronous and not finished (or it failed).</td><td>Wait, then rerun with <code>--do-only-delete-host</code>. Next time use <code>--wait-for-filesets-sec</code>.</td></tr>
+<tr><td>Host skipped: "on cluster X, not --cluster-name"</td><td>The host is registered to a different cluster than the one you named.</td><td>Run again with the right <code>--cluster-name</code>, or omit it to delete hosts on any cluster through RSC.</td></tr>
+<tr><td><code>--cdm-api</code> error: needs <code>--cluster-name</code></td><td>CDM host deletion goes through one cluster.</td><td>Add <code>--cluster-name</code>, or drop <code>--cdm-api</code> to delete through RSC.</td></tr>
+<tr><td>No relics appear after deleting filesets</td><td>The default expires snapshots immediately.</td><td>Expected. Use <code>--relic-snapshots</code> only if you want relics.</td></tr>
+<tr><td>Rows with <code>sourceExpiry</code> UNKNOWN are never deleted</td><td>RSC returned no retention for the copy on the cluster. Only an archive or replica copy exists.</td><td>Expected. This script does not delete archive or replica copies. Handle those in RSC.</td></tr>
+<tr><td>Snapshots <code>Skipped</code>: "retention locked", "on legal hold", "pending", or "now ..., not a relic"</td><td>The snapshot is protected, or the object is no longer a relic.</td><td>Leave them, or resolve the lock or hold first, then list again.</td></tr>
+<tr><td>Snapshots show <code>Still listed</code> after a relic delete</td><td>Deletion in RSC is asynchronous.</td><td>Rerun the same command later. They then show as <code>Already gone</code>.</td></tr>
+<tr><td>Relic listing run exits 1 with "Could not read: ..."</td><td>One or more clusters could not be read.</td><td>Rerun for those clusters with <code>--cluster</code>.</td></tr>
+<tr><td>A fileset batch fails with "already applied"</td><td>RSC rejects the whole batch when a host in it already has the fileset.</td><td>Rerun. Hosts that have the fileset are skipped.</td></tr>
+</tbody></table></div>
+
+<footer>
+  RSC Host Lifecycle Runbook &middot; December 2026 &middot; Based on the headers and argument parsers of add_host_fileset.py, set_sla_sql_fileset.py, delete_fileset_host.py and get-delete-relics.py. Run any script with no arguments for its own short usage summary.
+</footer>
+
+</div>
+</body>
+</html>
