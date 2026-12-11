@@ -18,12 +18,23 @@ a host that is only a SQL host, or only a fileset host, is skipped (with the rea
 Author: Steven Tong
 GitHub: stevenctong
 Date: 11/17/26
-Updated: 11/19/26
+Updated: 12/11/26 (SQL Availability Groups are assigned at the AG)
 
 Requires Python 3.9+ and the 'requests' package.
 
 How it works
 - Finds the objects on the listed hosts, live from RSC or from an inventory CSV (--inventory-csv).
+- SQL: Availability Groups (AGs). A database in an AG is protected at the AG, not at the instance. For each SQL host found
+  live from RSC the script lists the host's databases and takes the AG from each database's logical path (the same lookup as
+  powershell/RSC/Check-Assign-SLA-SQL-AG.ps1), then reads each AG from RSC for its own SLA state, so an AG already on the target
+  SLA is skipped (AlreadyOnTarget) and one with a pending SLA is skipped (SkippedPending), like any other object. What a host gets:
+    only AG databases      the AG(s), not the SQL instance(s)
+    no AG databases        the SQL instance(s), as before
+    databases in and out   the AG(s) and the SQL instance(s), so the databases outside the AG are protected too
+  An AG that several hosts reach (every replica host sees it) is assigned once, under the first host that reaches it, and its row
+  lists the hosts (agInfo column of the Apply CSV). The object column reads 'AG: <name>'. The plan shows, per host, how many
+  databases are in an AG and what will be assigned. --skip-ag-check turns this off and assigns instances only, as before.
+  It does not apply to --inventory-csv (the inventory has no AG rows) or to filesets.
   For filesets, each host must have the fileset template (--fileset-name or --fileset-template-id)
   applied. The template must already exist and is never created or changed. Hosts that do not have
   it get it applied with bulkCreateFilesets (one call per cluster, after confirmation).
@@ -118,6 +129,9 @@ Debug (--debug, SQL pass, read-only)
   and the raw response). The host files include each host's rbsState. The run then continues
   as normal, so add --dry-run to look without changing any SLA.
 
+Apply CSV columns: the PowerShell script's columns, plus rbsState after hostStatus and agInfo after objectId (blank unless the object
+is an Availability Group: the hosts it was reached through and the databases seen).
+
 Statuses in the Apply CSV
   Applied          SLA assigned and RSC shows it
   Submitted        call accepted, not checked (--skip-polling)
@@ -132,6 +146,7 @@ Statuses in the Apply CSV
   SkippedAmbiguous    more than one host has the name, skipped
   SkippedNoTemplate   fileset template missing or not unique on the host's cluster, skipped
   NotInInventory      host is not in the --inventory-csv, skipped
+  CoveredByAg         SQL host whose only Availability Group(s) are assigned through another host in this run (not a failure)
 
 Examples (add --dry-run to any of them to see the plan without changing any SLA)
 
@@ -227,7 +242,7 @@ BAD_STATUSES = ('CallFailed', 'Timeout', 'NotAttempted', 'TemplateFailed')
 COLORS = {'red': '31', 'green': '32', 'yellow': '33', 'cyan': '36'}
 
 APPLY_COLUMNS = [
-    'workload', 'host', 'cluster', 'hostStatus', 'rbsState', 'object', 'objectId', 'beforeAssignment',
+    'workload', 'host', 'cluster', 'hostStatus', 'rbsState', 'object', 'objectId', 'agInfo', 'beforeAssignment',
     'beforeSla', 'beforeSlaId', 'beforePendingSla', 'targetSla', 'assignMutation', 'applyMode',
     'callGroup', 'callSec', 'effectiveSec', 'status', 'error'
 ]
@@ -320,6 +335,58 @@ Q_SQL_HOST_INSTANCES = '''query MssqlHostInstancesQuery($first: Int!, $after: St
       pageInfo {
         endCursor
         hasNextPage
+      }
+    }
+  }'''
+
+# The databases of a SQL host. A database in an Availability Group (AG) has the AG in its logicalPath (objectType
+# MssqlAvailabilityGroup, with the AG's id in fid). The SLA of an AG is read from the AG itself, see Q_AVAILABILITY_GROUP.
+Q_SQL_HOST_DATABASES = '''query MssqlHostDatabasesQuery($id: UUID!, $typeFilter: [HierarchyObjectTypeEnum!], $first: Int, $after: String) {
+    hierarchyObject(fid: $id) {
+      id
+      name
+      ... on MssqlHost {
+        databaseDescendantConnection: descendantConnection(typeFilter: $typeFilter, first: $first, after: $after) {
+          edges {
+            node {
+              id
+              name
+              logicalPath {
+                fid
+                name
+                objectType
+              }
+              ... on MssqlDatabase {
+                isInAvailabilityGroup
+              }
+            }
+          }
+          pageInfo {
+            endCursor
+            hasNextPage
+          }
+        }
+      }
+    }
+  }'''
+
+# One Availability Group, with its own SLA state (what the assignment is checked against)
+Q_AVAILABILITY_GROUP = '''query MssqlAvailabilityGroupQuery($fid: UUID!) {
+    mssqlAvailabilityGroup(fid: $fid) {
+      id
+      name
+      slaAssignment
+      effectiveSlaDomain {
+        id
+        name
+      }
+      pendingSla {
+        id
+        name
+      }
+      cluster {
+        id
+        name
       }
     }
   }'''
@@ -464,6 +531,7 @@ class Ctx(object):
         self.assign_call_number = 0
         self.assign_log_cluster = ''
         self.assign_log_target = ''
+        self.ag_notes = []      # per SQL host: what the Availability Group check found (set by resolve_live_sql)
 
     def executed_column(self):
         """Host CSV column this pass writes: 'executed_sql' or 'executed_fileset'."""
@@ -762,6 +830,142 @@ def new_filesets_on_cluster(ctx, cluster_id, definitions):
     return invoke_rsc(ctx, Q_BULK_CREATE_FILESETS, {'clusterUuid': cluster_id, 'definitions': defs})
 
 
+def get_host_database_ags(ctx, host_id):
+    """The databases of one SQL host and, for the ones in an Availability Group, the AG. Returns (total database count, a dict
+    AG id -> {'id', 'name', 'databases': [database names]}). A database flagged as in an AG whose logical path has no AG is
+    counted as not in an AG, and listed in the second part of the return value for the warning."""
+    ags = {}
+    total = 0
+    odd = []
+    after = None
+    while True:
+        variables = {'id': host_id, 'typeFilter': ['Mssql'], 'first': 1000}
+        if after:
+            variables['after'] = after
+        data = invoke_rsc(ctx, Q_SQL_HOST_DATABASES, variables)['data']
+        connection = dig(data, 'hierarchyObject', 'databaseDescendantConnection') or {}
+        for edge in connection.get('edges') or []:
+            node = (edge or {}).get('node') or {}
+            if not node.get('id'):
+                continue
+            total += 1
+            if not node.get('isInAvailabilityGroup'):
+                continue
+            ag = next((p for p in (node.get('logicalPath') or []) if p and p.get('objectType') == 'MssqlAvailabilityGroup' and p.get('fid')), None)
+            if ag is None:
+                odd.append(node.get('name'))
+                continue
+            entry = ags.setdefault(ikey(ag['fid']), {'id': ag['fid'], 'name': ag.get('name') or ag['fid'], 'databases': []})
+            entry['databases'].append(node.get('name'))
+        page = connection.get('pageInfo') or {}
+        after = page.get('endCursor')
+        if not page.get('hasNextPage') or not after:
+            break
+    return total, ags, odd
+
+
+def get_availability_group(ctx, fid):
+    """One AG with its own SLA state, or None when RSC does not return it."""
+    return invoke_rsc(ctx, Q_AVAILABILITY_GROUP, {'fid': fid})['data'].get('mssqlAvailabilityGroup')
+
+
+def add_availability_groups(ctx, host_objs):
+    """For each resolved SQL host, find the Availability Groups its databases are in (the databases are listed, the AG is taken from each
+    database's logical path), read each AG from RSC for its own SLA state, and decide what the host is assigned:
+      only AG databases   the AG(s), not the instance
+      no AG databases     the instance(s), as before
+      both                the AG(s) and the instance(s)
+    An AG is an object like an instance: it goes in the host's 'instances' list, so the decision (already on the target, pending, assign),
+    the batching, the polling and the Apply CSV treat it the same way. An AG that several hosts reach is assigned once, under the first
+    host that reaches it, and the other hosts are listed in its row. Returns the list of host notes for the plan."""
+    notes = []
+    seen = {}
+    for host in host_objs:
+        try:
+            total, ags, odd = get_host_database_ags(ctx, host['id'])
+        except Exception as exc:
+            say("  Could not list the databases of %s, so its AGs are not checked and its instances are assigned: %s" % (host['name'], exc), 'yellow')
+            notes.append({'host': host['name'], 'agCount': 0, 'agDatabases': 0, 'otherDatabases': None, 'agNames': '', 'rule': 'instance',
+                          'text': 'databases could not be listed (%s)' % str(exc)[:120]})
+            continue
+        ag_db = sum(len(a['databases']) for a in ags.values())
+        other = total - ag_db
+        if odd:
+            say("  %s: %d database(s) are flagged as in an AG but their logical path has no AG (%s): treated as not in an AG" % (
+                host['name'], len(odd), ', '.join(str(x) for x in odd[:3])), 'yellow')
+        if not ags:
+            notes.append({'host': host['name'], 'agCount': 0, 'agDatabases': 0, 'otherDatabases': total, 'agNames': '', 'rule': 'instance',
+                          'text': 'no databases in an AG: the instance(s) are assigned'})
+            continue
+        ag_objects = []
+        shared = []
+        for key, a in ags.items():
+            if key in seen:
+                seen[key]['hosts'].append(host['name'])
+                shared.append(a['name'])
+                continue
+            node = None
+            try:
+                node = get_availability_group(ctx, a['id'])
+            except Exception as exc:
+                say("  Could not read AG %s from RSC (%s), it is assigned without a state check" % (a['name'], str(exc)[:120]), 'yellow')
+            cluster = (node or {}).get('cluster') or {}
+            obj = object_from_node(host['name'], host['id'], cluster.get('id') or (host['instances'][0]['clusterId'] if host['instances'] else None),
+                                   cluster.get('name') or (host['instances'][0]['clusterName'] if host['instances'] else None),
+                                   node or {'id': a['id'], 'name': a['name']}, host.get('rbsState') or 'unknown')
+            obj['instanceName'] = 'AG: %s' % ((node or {}).get('name') or a['name'])
+            obj['instanceId'] = a['id']
+            obj['isAg'] = True
+            obj['agDatabases'] = list(a['databases'])
+            obj['agHosts'] = [host['name']]
+            if node is None:
+                obj['state'] = None
+            seen[key] = {'obj': obj, 'hosts': obj['agHosts']}
+            ag_objects.append(obj)
+        names = ', '.join(unique_ordered(a['name'] for a in ags.values()))
+        if not ag_objects and other == 0:
+            # every AG of this host was already taken by an earlier host: nothing of its own to assign, but it is not a problem
+            host['coveredByAg'] = ', '.join(unique_ordered(a['name'] for a in ags.values()))
+        if other > 0:
+            rule = 'both'
+            text = '%d database(s) are in an AG (%s) and %d are not: the AG(s) and the instance(s) are assigned' % (ag_db, names, other)
+            host['instances'] = ag_objects + host['instances']
+        else:
+            rule = 'ag'
+            text = 'all %d database(s) are in an AG (%s): the AG(s) are assigned, not the instance(s)' % (ag_db, names)
+            host['instances'] = ag_objects
+        if shared:
+            text += ' (%s also reached through another host, assigned once)' % ', '.join(unique_ordered(shared))
+        notes.append({'host': host['name'], 'agCount': len(ags), 'agDatabases': ag_db, 'otherDatabases': other, 'agNames': names, 'rule': rule, 'text': text})
+    return notes
+
+
+def print_ag_notes(notes):
+    """The AG findings, one line per host that has them, in the plan."""
+    with_ag = [n for n in notes if n['agCount']]
+    if not with_ag and not notes:
+        return
+    say('  Availability Groups:')
+    say('    %d of %d SQL host(s) have databases in an AG (%d distinct AG(s)). An AG is assigned the SLA itself, and counted once however many hosts reach it.' % (
+        len(with_ag), len(notes), len(unique_ordered(n['agNames'] for n in with_ag if n['agNames']))))
+    for n in notes:
+        if n['agCount'] or n['rule'] == 'instance' and n['otherDatabases'] is None:
+            say('    %s: %s' % (n['host'], n['text']), 'yellow' if n['rule'] == 'both' or n['otherDatabases'] is None else None)
+    both = [n for n in with_ag if n['rule'] == 'both']
+    if both:
+        say('    %d host(s) have databases both in and outside an AG: they get the AG(s) and the instance(s), so the databases outside the AG are protected too.' % len(both), 'yellow')
+
+
+def ag_info_text(obj):
+    """For the Apply CSV (agInfo column): for an Availability Group the hosts that reach it and its databases on them, blank for any other
+    object."""
+    if not obj.get('isAg'):
+        return ''
+    dbs = obj.get('agDatabases') or []
+    shown = ', '.join(str(d) for d in dbs[:8]) + (' ... and %d more' % (len(dbs) - 8) if len(dbs) > 8 else '')
+    return 'AG reached through host(s): %s; databases seen: %d (%s)' % (', '.join(obj.get('agHosts') or []), len(dbs), shown)
+
+
 def get_sla_states(ctx, object_ids):
     """Current SLA state of objects, 50 per query."""
     states = []
@@ -964,7 +1168,7 @@ def invoke_apply_sla(ctx, objects, spec, results):
     for o in objects:
         results[ikey(o['instanceId'])] = {
             'workload': ctx.workload, 'assignMutation': args.assign_mutation, 'applyMode': args.apply_mode,
-            'host': o['hostName'], 'object': o['instanceName'], 'objectId': o['instanceId'],
+            'host': o['hostName'], 'object': o['instanceName'], 'objectId': o['instanceId'], 'agInfo': ag_info_text(o),
             'beforeAssignment': o['assignment'], 'beforeSla': o['currentSla'], 'targetSla': spec['label'],
             'callGroup': None, 'callSec': None, 'effectiveSec': None, 'status': 'NotAttempted', 'error': '',
         }
@@ -1443,6 +1647,11 @@ def resolve_live_sql(ctx):
         host_objs.append({'name': node['name'], 'id': node['id'], 'rbsState': rbs, 'instances': instances})
     say('Resolved %d of %d SQL host(s), skipping %d' % (len(host_objs), len(ctx.host_names), len(skipped)),
         'yellow' if skipped else None)
+    if host_objs and not ctx.args.skip_ag_check:
+        say('Checking the databases of %d SQL host(s) for Availability Groups' % len(host_objs))
+        started = time.monotonic()
+        ctx.ag_notes = add_availability_groups(ctx, host_objs)
+        say('Availability Group check done in %ds' % round(time.monotonic() - started))
     return host_objs, [], skipped
 
 
@@ -1702,6 +1911,8 @@ def executed_text(row):
         return 'Skipped: pending SLA, %s' % row['detail']
     if status in SKIP_HOST_LABELS:
         return 'Skipped: %s' % row['detail']
+    if status == 'CoveredByAg':
+        return 'CoveredByAg: %s' % row['detail']
     return str(status)
 
 
@@ -1906,6 +2117,7 @@ def build_parser():
     parser.add_argument('--timeout-sec', type=int, default=3600, help='Maximum seconds to wait for all objects to show the SLA, counted per pass. Default: 3600 (60 minutes). An object not confirmed by then is recorded as Timeout, which does not mean the assignment failed.')
     parser.add_argument('--csv-output-prefix', default='./rubrik_', help='Location and prefix for output files. The report name and timestamp are appended. The directory must exist. Default: ./rubrik_')
     parser.add_argument('--verify-ssl', action='store_true', help='Verify the TLS certificate. Off by default, so self-signed certificates work. With verification off the token and every API call could be intercepted, so add this on a network you do not trust.')
+    parser.add_argument('--skip-ag-check', action='store_true', help='SQL only: do not look for Availability Groups. By default the databases of every SQL host are checked, and a database in an AG gets the SLA on the AG (not on the instance). Use this to assign instances only, as before. Not used with --inventory-csv, which has no AG rows.')
     parser.add_argument('--debug', action='store_true', help='SQL pass only: before resolving hosts, get every SQL host RSC returns with no cluster filter and with the --cluster-name filter, compare with the listed hosts, and write the results to sql_debug_*.csv and sql_debug_raw-*.json (nothing is listed on screen). Read-only.')
     parser.add_argument('--dry-run', action='store_true', help='Show the plan and exit without changing any SLA. No Apply CSV is written. The host CSV (--host-csv-path) rbsState column is refreshed, since the run reads each host state.')
     parser.add_argument('--skip-confirm', action='store_true', help='Skip the confirmation prompt (y or yes).')
@@ -2143,6 +2355,7 @@ def run_pass(ctx, workload, target_spec):
         host_objs = [h for h in host_objs if h['instances']]
     for nh in need_template_hosts:
         say("Host %s does not have fileset template '%s'. It will be applied." % (nh['name'], ctx.fileset_name), 'yellow')
+    covered_hosts = [h for h in host_objs if h.get('coveredByAg') and not h['instances']]
     apply_objects = [o for h in host_objs for o in h['instances']]
 
     if not apply_objects and not need_template_hosts:
@@ -2192,6 +2405,8 @@ def run_pass(ctx, workload, target_spec):
     if ctx.workload == 'Fileset':
         say('  Fileset template:         %s' % ctx.fileset_name)
     print_plan_counts(ctx, host_objs, need_template_hosts, skipped_hosts, apply_objects, todo_objects, on_target_count, pending_count)
+    if ctx.workload == 'SQL' and ctx.ag_notes:
+        print_ag_notes(ctx.ag_notes)
     skipped_pending_objs = [o for o in apply_objects if decision_by_id[ikey(o['instanceId'])] == 'SkippedPending']
     if skipped_hosts or skipped_pending_objs:
         say('  Skipped, no SLA will be assigned:', 'yellow')
@@ -2252,7 +2467,8 @@ def run_pass(ctx, workload, target_spec):
     # If the run is interrupted this file still holds the starting state. It is rewritten with the results at the end.
     start_rows = [{
         'workload': ctx.workload, 'host': o['hostName'], 'cluster': o['clusterName'], 'hostStatus': 'Pending',
-        'rbsState': o.get('rbsState') or 'unknown', 'object': o['instanceName'], 'objectId': o['instanceId'], 'beforeAssignment': o['assignment'],
+        'rbsState': o.get('rbsState') or 'unknown', 'object': o['instanceName'], 'objectId': o['instanceId'], 'agInfo': ag_info_text(o),
+        'beforeAssignment': o['assignment'],
         'beforeSla': o['currentSla'], 'beforeSlaId': dig(o, 'state', 'effectiveSlaDomain', 'id'),
         'beforePendingSla': dig(o, 'state', 'pendingSla', 'name'), 'targetSla': target_spec['label'],
         'assignMutation': args.assign_mutation, 'applyMode': args.apply_mode,
@@ -2273,6 +2489,12 @@ def run_pass(ctx, workload, target_spec):
     apply_rows = sorted(apply_rows, key=lambda r: (str(r['host']).casefold(), str(r['object']).casefold()))
 
     host_log_rows = build_host_log_rows(ctx, apply_rows, need_template_hosts, skipped_hosts, unverified)
+    for ch in covered_hosts:
+        host_log_rows.append({
+            'workload': ctx.workload, 'host': ch['name'], 'status': 'CoveredByAg', 'templateApplied': False, 'objects': 0, 'slaAssigned': 0,
+            'alreadyOnTarget': 0, 'skippedPending': 0, 'notAssigned': 0,
+            'detail': 'its only Availability Group(s) (%s) are assigned through another host in this run' % ch['coveredByAg'],
+        })
     rbs_by_host_name = collect_rbs(host_objs, need_template_hosts, skipped_hosts)
     host_status_by_host = {h['host'].lower(): h['status'] for h in host_log_rows}
 
@@ -2286,7 +2508,7 @@ def run_pass(ctx, workload, target_spec):
             'workload': ctx.workload, 'host': r['host'], 'cluster': start['cluster'] if start else '',
             'hostStatus': host_status_by_host.get(str(r['host']).lower(), ''),
             'rbsState': start['rbsState'] if start else rbs_by_host_name.get(str(r['host']).lower(), 'unknown'),
-            'object': r['object'], 'objectId': r['objectId'],
+            'object': r['object'], 'objectId': r['objectId'], 'agInfo': r.get('agInfo', ''),
             'beforeAssignment': start['beforeAssignment'] if start else r['beforeAssignment'],
             'beforeSla': start['beforeSla'] if start else r['beforeSla'],
             'beforeSlaId': start['beforeSlaId'] if start else '',
@@ -2296,6 +2518,11 @@ def run_pass(ctx, workload, target_spec):
             'status': r['status'], 'error': r['error'],
         })
     final_rows.extend(skip_row(ctx, target_spec, x) for x in skipped_hosts)
+    for ch in covered_hosts:
+        final_rows.append({'workload': ctx.workload, 'host': ch['name'], 'cluster': '', 'hostStatus': 'CoveredByAg',
+                           'rbsState': ch.get('rbsState') or 'unknown', 'object': '', 'objectId': '', 'targetSla': target_spec['label'],
+                           'assignMutation': args.assign_mutation, 'applyMode': args.apply_mode, 'status': 'CoveredByAg',
+                           'error': 'its only Availability Group(s) (%s) are assigned through another host in this run' % ch['coveredByAg']})
     write_apply_csv(ctx, final_rows, APPLY_COLUMNS)
 
     # Record each host's last status and time in this workload's column of the host CSV
