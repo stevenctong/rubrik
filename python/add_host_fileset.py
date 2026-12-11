@@ -11,7 +11,7 @@ refresh and the fileset creation are one call per host.
 Author: Steven Tong
 GitHub: stevenctong
 Date: 11/20/26
-Updated: 12/4/26 (a host on another cluster is registered here too, timestamps and elapsed times, 504 handling, batches of 5 every 30s)
+Updated: 12/11/26 (--monitor-status polls during registration and after the calls, 3 retries, a host on another cluster is registered here too, timestamps and elapsed times, 504 handling, batches of 5 every 30s)
 
 Requires Python 3.9+ and the 'requests' package.
 
@@ -104,6 +104,36 @@ certificate was just updated, may not show CONNECTED yet, so rerun the script la
 change the exit code. It is skipped for a dry run, a cancelled run, and a run that sent nothing.
 No SLA is assigned, so the new filesets are unprotected. Assign one afterwards, for example with set_sla_sql_fileset.py.
 
+--monitor-status: many calls time out (RSC answers with its own gateway timeout after about 300 seconds), so the status a call
+returns often does not show what really happened. With --monitor-status the single final check is replaced by a poll loop:
+  0. During the registration step (most registration calls time out after about 5 minutes, but the hosts do get registered), the
+     inventory is read for this cluster between two registration calls once 15 minutes have passed (--register-poll-interval-sec). The
+     hosts found registered get their next step right away, in batches: a certificate update if they are DISCONNECTED, the fileset if
+     they are CONNECTED and lack it. They are left out of the registration calls still to send (hostAddStatus then reads "Added
+     (found registered by a poll)"). Their certUpdateStatus and filesetStatus show the real result of those calls, and the detail
+     column keeps the history, for example "history: registration poll 1: found registered on the cluster (DISCONNECTED);
+     registration poll 1: certificate update requested (sent after that read); registration poll 2: fileset created (sent after
+     that read)". The normal certificate and fileset steps and the polls below then skip what was already sent.
+  1. The inventory is read right after the calls. It prints how many hosts are registered, CONNECTED and have the fileset, and each
+     host's original state -> state now. The final columns are filled, and for a host whose call status is stale the detail column
+     gets "Final inventory state: <registered, RBS state, fileset>; history: <what the polls and the monitor sent, oldest first>;
+     <the original detail>" (the state is the one at the last read, and a step sent after it says "sent after that read"). The call
+     columns (hostAddStatus, certUpdateStatus, filesetStatus) keep what the run's own calls returned: only a step that a poll or the
+     monitor sent itself shows that call's result.
+  2. What is still outstanding is sent, in batches of --batch-size with --batch-delay-sec between them: a certificate update to
+     hosts that are registered but not CONNECTED, and the fileset to hosts that are CONNECTED and lack it. The monitor sends each
+     step to a host at most once, never registers a host, and holds back a host whose own call was not confirmed until poll 2,
+     since that call may still finish.
+  3. If hosts are not complete it prints "Next poll in 5 minutes" (--monitor-interval-sec) and reads the inventory again, printing
+     how many more hosts are registered, CONNECTED and have the fileset since the last poll.
+  4. While any of those counts goes up it keeps polling. When none went up for 3 polls in a row (--monitor-retries, so 15 minutes
+     of checking at the 5 minute interval; an increase resets the count, and so does a poll right after the monitor sent calls or held
+     some back, since those need a poll to show their effect), or everything is complete, it stops and prints the final results:
+     what is complete and, by reason, what is not.
+There is no time limit. Press Ctrl+C at any time to stop: the status CSV is saved after every poll. Exit code with --monitor-status:
+0 when every host is complete (registered, CONNECTED and with the fileset, for the steps of the run), 1 if not, 130 on Ctrl+C.
+Add it to the same command: python3 add_host_fileset.py ... --monitor-status [--monitor-interval-sec 300] [--monitor-retries 3] [--register-poll-interval-sec 900]. It is ignored with --dry-run.
+
 IMPORTANT: This registers real hosts, updates certificates and creates filesets. Run with --dry-run first to see the lists.
 
 What a full run prints (two new hosts, one call per step, then the final check). Every line starts with the time it was
@@ -123,6 +153,7 @@ printed, [HH:MM:SS], left off below to keep the example short:
       gp1-fs-01.rubrikdemo.com, gp1-fs-02.rubrikdemo.com
   Continue? Type y or yes (any case) to make these changes: y
   Registering 2 host(s) to gp1-alpha
+    --monitor-status: the inventory is polled every 15 minutes while hosts are registered (--register-poll-interval-sec), and ...
     Submitting RSC async registration batch 1/1: hosts 1-2 of 2 (2 host(s)). Waiting up to 1800s (30 minutes) for the API reply.
     Last registration batch. Host status is checked in the final inventory, not between batches.
     Register call 1/1 (async): 2 host(s) sent, RSC listed 2 (took 2s)
@@ -145,6 +176,17 @@ printed, [HH:MM:SS], left off below to keep the example short:
   Final state (from a fresh inventory): finalHostState Registered on gp1-alpha 2, finalRbsState CONNECTED 2,
   finalFileset Has fileset 2
   (each of those is a small count table, shown here on one line)
+
+With --monitor-status a run with many timed-out registrations prints, between registration calls and then after them (shortened):
+  Registration poll 1: 15 minutes since the last read, reading the inventory (cluster only)...
+  Registration poll 1: 14 of the 62 host(s) in this step are registered now (14 new since the last read), 48 registration(s) still to send
+  Registration poll 1: 5 certificate update(s) to send (DISCONNECTED), 6 fileset(s) to create (CONNECTED, no fileset)
+  Monitor poll 1 results, compared with the original state:
+    Registered on gp1-alpha:                          62 of 62   (+62)
+    RBS state CONNECTED:                              57 of 62   (+57)
+    Has the fileset:                                  41 of 62   (+41)
+  Next poll in 5 minutes (at 14:35:12). Press Ctrl+C at any time to stop monitoring: the status CSV is saved after every poll.
+  No increase since the last poll (2 of 3 in a row before the monitor stops, 10 minutes of checking so far). Any increase starts the count again.
 
 When RSC answers a call with its own gateway timeout (after about 300 seconds), the line reads, for example:
   Fileset call 3/21 NOT CONFIRMED for 5 host(s): the server answered with a gateway timeout (code 504), so the result is not known.
@@ -337,7 +379,8 @@ import os
 import sys
 import time
 import urllib.parse
-from datetime import datetime
+from collections import Counter
+from datetime import datetime, timedelta
 
 import requests
 
@@ -356,6 +399,9 @@ DEFAULT_CDM_PAUSE = 1             # seconds between the per-host CDM calls (refr
 DEFAULT_BATCH_DELAY = 30           # seconds to pause between the batches of one step
 DEFAULT_BATCH_SIZE = 5             # hosts per bulk call
 DEFAULT_CALL_TIMEOUT = 900        # seconds to wait for each bulkUpdateHost and bulkCreateFilesets call
+DEFAULT_MONITOR_INTERVAL = 300    # seconds between the inventory polls of --monitor-status
+DEFAULT_MONITOR_RETRIES = 3       # polls in a row with no increase before --monitor-status stops
+DEFAULT_REGISTER_POLL = 900       # seconds between the inventory polls during the registration step of --monitor-status
 
 ### GRAPHQL ###
 
@@ -527,6 +573,7 @@ class Ctx(object):
         self.cdm_session = None     # CDM session id, deleted when the run ends
         self.cdm_address = None     # the CDM node the run is talking to
         self.start = time.monotonic()   # for the total run time
+        self.incycle = None             # the state of the polls during the registration step (--monitor-status), see begin_incycle
 
 
 def say(text='', color=None):
@@ -733,13 +780,14 @@ def get_cluster(ctx, name):
     return nodes[0]['id'], nodes[0]['name']
 
 
-def get_inventory(ctx):
+def get_inventory(ctx, cluster_id=None):
     """Every host under the host root on every cluster, with its filesets (relic, replicated and KUPR hosts and
-    ghost or relic filesets excluded)."""
+    ghost or relic filesets excluded). With a cluster id only the hosts of that cluster are read, which is much faster on a large
+    environment (the polls of --monitor-status use it, the first read does not, since it also looks for hosts on other clusters)."""
     variables = {
         'hostRoot': ctx.args.host_root,
         'first': PAGE_SIZE,
-        'filter': [
+        'filter': ([{'field': 'CLUSTER_ID', 'texts': [cluster_id]}] if cluster_id else []) + [
             {'field': 'IS_RELIC', 'texts': ['false']},
             {'field': 'IS_REPLICATED', 'texts': ['false']},
             {'field': 'IS_KUPR_HOST', 'texts': ['false']},
@@ -1008,6 +1056,11 @@ def cdm_register_hosts(ctx, rows, cluster_id):
         % (timeout, format_duration(timeout)))
     for number, batch in enumerate(calls, 1):
         pause_before_batch(ctx, number, len(calls), 'registration')
+        incycle_poll(ctx)
+        batch = incycle_skip_registered(ctx, batch)
+        if not batch:
+            say('  Registration call %d/%d: every host of this batch was found registered, nothing to send.' % (number, len(calls)))
+            continue
         announce_registration_batch(number, len(calls), batch, len(rows), ctx.args.batch_size, timeout,
                                     ctx.args.batch_delay_sec, 'CDM async')
         started = time.monotonic()
@@ -1303,6 +1356,13 @@ def final_check(ctx, rows, cluster_id, cluster_name, template_id):
             r['finalFileset'] = ''
         say('Final check failed, the inventory could not be read: %s' % exc, 'red')
         return False
+    apply_inventory(rows, inventory, cluster_id, cluster_name, template_id)
+    return True
+
+
+def apply_inventory(rows, inventory, cluster_id, cluster_name, template_id):
+    """Fill finalHostState, finalRbsState and finalFileset of every row from an inventory (and the host id and fileset id when the
+    row did not have them). Used by the final check and by every poll of --monitor-status."""
     by_name = {}
     for host in inventory:
         by_name.setdefault(ikey(host.get('name')), []).append(host)
@@ -1334,7 +1394,6 @@ def final_check(ctx, rows, cluster_id, cluster_name, template_id):
             r['finalHostState'] = 'Not found'
             r['finalRbsState'] = ''
             r['finalFileset'] = 'n/a' if not template_id else ''
-    return True
 
 
 def print_final_summary(rows):
@@ -1351,6 +1410,440 @@ def print_final_summary(rows):
         if any(r['finalFileset'] in ('Has fileset', 'No fileset') for r in here):
             print_table([{'finalFileset': k, 'Count': len(g)} for k, g in
                          sorted(group_by(here, lambda r: r['finalFileset']), key=lambda x: x[0].casefold())], ['finalFileset', 'Count'])
+
+
+### POLLS DURING THE REGISTRATION STEP ###
+# With --monitor-status the registration step does not just fire its calls and wait: most of them time out after about 5 minutes with no
+# status, while the hosts do get registered. So between two registration calls, once --register-poll-interval-sec (15 minutes) has
+# passed, the inventory is read, the hosts that are now registered are found, and their next steps are done right away: a certificate
+# update for those that are registered but not connected, the fileset for those that are CONNECTED and lack it. Registration then goes
+# on with the next batch, and the hosts that are already registered are left out of it.
+
+
+def begin_incycle(ctx, reg_rows, all_rows, cluster_id, cluster_name, template_id, do_cert, do_fileset):
+    """Set up the polls of the registration step. Does nothing without --monitor-status."""
+    if not ctx.args.monitor_status:
+        ctx.incycle = None
+        return
+    ctx.incycle = {
+        'reg_rows': reg_rows, 'rows': all_rows, 'cluster_id': cluster_id, 'cluster_name': cluster_name, 'template_id': template_id,
+        'do_cert': do_cert, 'do_fileset': do_fileset, 'last': time.monotonic(), 'polls': 0,
+        'cert_sent': set(), 'fileset_sent': set(), 'registered_seen': set(), 'busy': False,
+    }
+    say('  --monitor-status: the inventory is polled every %s while hosts are registered (--register-poll-interval-sec), and the hosts found registered '
+        'get their certificate update and fileset right away.' % format_duration(ctx.args.register_poll_interval_sec), 'cyan')
+
+
+def incycle_note(r, text):
+    r.setdefault('_notes', []).append(text)
+
+
+def incycle_send(ctx, st, kind, rows, poll):
+    """Send one step to hosts found registered, with the same calls as the run (batches of --batch-size, --batch-delay-sec between
+    them). The status columns show the real result of the call, and the history goes to the detail column."""
+    what = 'certificate update' if kind == 'cert' else 'fileset creation'
+    say('Registration poll %d: sending the %s to %d host(s) that are registered and need it' % (poll, what, len(rows)), 'cyan')
+    step_start = time.monotonic()
+    for r in rows:
+        if kind == 'cert':
+            r['certUpdateStatus'] = 'To be updated'
+        else:
+            r['filesetStatus'] = 'To be created'
+    if kind == 'cert':
+        (cdm_refresh_hosts if ctx.args.cdm_api else update_certs)(ctx, rows)
+    elif ctx.args.cdm_api:
+        cdm_create_filesets(ctx, rows, st['template_id'])
+    else:
+        create_filesets(ctx, rows, st['cluster_id'], st['template_id'])
+    for r in rows:
+        status = r['certUpdateStatus'] if kind == 'cert' else r['filesetStatus']
+        if status not in ('Update failed', 'Create failed'):
+            st['cert_sent' if kind == 'cert' else 'fileset_sent'].add(ikey(r['host']))
+        incycle_note(r, 'registration poll %d: %s (sent after that read)' % (poll, action_note(kind, status)))
+    say('Registration poll %s step finished%s' % (what, took(step_start)), 'cyan')
+
+
+def incycle_poll(ctx, force=False):
+    """Called before each registration batch. If --register-poll-interval-sec has passed (or force), read the inventory, mark the
+    hosts found registered, and do their outstanding steps. Never raises except for Ctrl+C: a failed read is reported and the next
+    batch goes on."""
+    st = ctx.incycle
+    if not st or st['busy']:
+        return
+    interval = ctx.args.register_poll_interval_sec
+    since = time.monotonic() - st['last']
+    if not force and since < interval:
+        return
+    st['busy'] = True
+    try:
+        st['polls'] += 1
+        poll = st['polls']
+        say('Registration poll %d: %s since the last read, reading the inventory%s (cluster only)...' % (
+            poll, format_duration(since), ' from the CDM cluster' if ctx.args.cdm_api else ''), 'cyan')
+        started = time.monotonic()
+        try:
+            inventory = cdm_inventory(ctx, st['template_id']) if ctx.args.cdm_api else get_inventory(ctx, st['cluster_id'])
+        except Exception as exc:
+            say('  The inventory could not be read, registration goes on: %s' % exc, 'red')
+            st['last'] = time.monotonic()
+            return
+        say('Registration poll %d: inventory read%s' % (poll, took(started)))
+        rows = st['rows']
+        apply_inventory(rows, inventory, st['cluster_id'], st['cluster_name'], st['template_id'])
+        do_cert, do_fileset = st['do_cert'], st['do_fileset']
+        newly = [r for r in st['reg_rows'] if reg_of(r) and ikey(r['host']) not in st['registered_seen']]
+        for r in newly:
+            st['registered_seen'].add(ikey(r['host']))
+            if r['hostAddStatus'] in ('To be added', 'Add not confirmed', 'Add not confirmed (timed out)', 'Add submitted (not yet confirmed)'):
+                incycle_note(r, 'registration poll %d: found registered on the cluster (%s)' % (poll, r.get('finalRbsState') or 'unknown'))
+        todo = [r for r in st['reg_rows'] if r['hostAddStatus'] == 'To be added']
+        say('Registration poll %d: %d of the %d host(s) in this step are registered now (%d new since the last read), %d registration(s) still to send'
+            % (poll, sum(1 for r in st['reg_rows'] if reg_of(r)), len(st['reg_rows']), len(newly), len(todo)))
+        # the hosts now registered, and what each still needs (the same rules as the monitor)
+        # poll number 2 here only means 'do not hold back hosts whose own call was not confirmed': in this step that is every host
+        cert, fileset, _, _ = monitor_outstanding(rows, 2, do_cert, do_fileset, st['cert_sent'], st['fileset_sent'])
+        mine = set(id(r) for r in st['reg_rows'])
+        cert = [r for r in cert if id(r) in mine and view_final(r)[1] == 'DISCONNECTED']   # REFRESHING and unknown settle on their own
+        fileset = [r for r in fileset if id(r) in mine]
+        say('Registration poll %d: %d certificate update(s) to send (DISCONNECTED), %d fileset(s) to create (CONNECTED, no fileset)'
+            % (poll, len(cert), len(fileset)))
+        if cert:
+            incycle_send(ctx, st, 'cert', cert, poll)
+        if fileset:
+            incycle_send(ctx, st, 'fileset', fileset, poll)
+        update_details(rows, do_fileset)
+        write_output(ctx, rows)
+        st['last'] = time.monotonic()
+    finally:
+        st['busy'] = False
+
+
+def incycle_skip_registered(ctx, batch):
+    """The hosts of a registration batch that a poll found registered are not sent again. Returns the hosts still to register."""
+    st = ctx.incycle
+    if not st:
+        return batch
+    keep = []
+    for r in batch:
+        if ikey(r['host']) in st['registered_seen'] and reg_of(r):
+            r['hostAddStatus'] = 'Added (found registered by a poll)'
+            r['hostId'] = r['hostId'] or ''
+            r['rbsState'] = r.get('finalRbsState') or 'unknown'
+            incycle_note(r, 'not sent for registration: a poll found it already registered')
+            say('  %s was found registered by a poll, so it is not sent for registration.' % r['host'])
+        else:
+            keep.append(r)
+    return keep
+
+
+### MONITOR ###
+# --monitor-status: after the calls, read the inventory again and again until nothing improves. The monitor does not change a row's own
+# status columns (hostAddStatus, certUpdateStatus, filesetStatus): they say what the run's call returned. What the inventory shows goes
+# in the final columns and in the detail column ('Final inventory state: ...; history: ...'). The monitor's own sends work on copies of
+# the rows, so their result is in the history only. (The polls of the registration step, above, send on the real rows, so there the
+# status columns do show the result.)
+
+
+def snapshot_originals(rows, do_fileset):
+    """Remember, before any call is sent, what each host was: registered on the cluster, its RBS state, whether it had the
+    fileset, and its detail. The before -> after of the monitor comes from this."""
+    for r in rows:
+        registered = r['hostStatus'] == 'On cluster'
+        r['_orig_registered'] = registered
+        r['_orig_rbs'] = (r['rbsState'] or '') if registered else ''
+        if not do_fileset:
+            r['_orig_fileset'] = 'n/a'
+        else:
+            r['_orig_fileset'] = 'Has fileset' if r['filesetStatus'] == 'Already has fileset' else 'No fileset'
+        r['_detail0'] = r['detail']
+        r['_notes'] = []
+
+
+def monitor_tracked(r):
+    """A host the monitor follows: not ambiguous, not flagged as not touched (a --do-only run that does not register it)."""
+    return (not r['hostStatus'].startswith('Ambiguous') and not r['hostAddStatus'].startswith('Not added')
+            and not r['hostAddStatus'].startswith('Cancelled'))
+
+
+def reg_of(r):
+    return str(r.get('finalHostState') or '').startswith('Registered on')
+
+
+def view_final(r):
+    """(registered on the cluster, RBS state, fileset) as the last inventory shows it."""
+    reg = reg_of(r)
+    return reg, ((r.get('finalRbsState') or '') if reg else ''), ((r.get('finalFileset') or '') if reg else '')
+
+
+def view_orig(r):
+    """The same three, as the host was before this run sent anything."""
+    reg = bool(r.get('_orig_registered'))
+    return reg, ((r.get('_orig_rbs') or '') if reg else ''), ((r.get('_orig_fileset') or '') if reg else '')
+
+
+def view_complete(view, do_cert, do_fileset):
+    reg, rbs, fileset = view
+    return reg and (not do_cert or rbs == 'CONNECTED') and (not do_fileset or fileset == 'Has fileset')
+
+
+def monitor_counts(rows, view, do_cert, do_fileset):
+    views = [view(r) for r in rows if monitor_tracked(r)]
+    return {'total': len(views), 'registered': sum(1 for v in views if v[0]),
+            'connected': sum(1 for v in views if v[0] and v[1] == 'CONNECTED'),
+            'fileset': sum(1 for v in views if v[0] and v[2] == 'Has fileset'),
+            'complete': sum(1 for v in views if view_complete(v, do_cert, do_fileset))}
+
+
+def delta_text(now, before):
+    diff = now - before
+    return ('+%d' % diff) if diff > 0 else (('%d' % diff) if diff < 0 else 'no change')
+
+
+def print_poll(poll, cur, before, label, cluster_name, do_fileset):
+    say('Monitor poll %d results, compared with %s:' % (poll, label), 'cyan')
+    lines = [('Registered on %s' % cluster_name, 'registered'), ('RBS state CONNECTED', 'connected')]
+    if do_fileset:
+        lines.append(('Has the fileset', 'fileset'))
+    lines.append(('Complete (every step of this run)', 'complete'))
+    for text, key in lines:
+        say('  %-44s %5d of %d   (%s)' % (text + ':', cur[key], cur['total'], delta_text(cur[key], before[key])))
+
+
+def print_transitions(rows, do_fileset):
+    """Poll 1: how many hosts went from which original state to which state now."""
+    pairs = {'Registration': Counter(), 'RBS state': Counter(), 'Fileset': Counter()}
+    for r in rows:
+        if not monitor_tracked(r):
+            continue
+        o, n = view_orig(r), view_final(r)
+        pairs['Registration'][('Registered' if o[0] else 'Not registered', 'Registered' if n[0] else 'Not registered')] += 1
+        pairs['RBS state'][(o[1] or '(not registered)', n[1] or '(not registered)')] += 1
+        if do_fileset:
+            pairs['Fileset'][(o[2] or 'No fileset', n[2] or 'No fileset')] += 1
+    say('Original state -> state now (what this run changed, whether or not its calls were confirmed):', 'cyan')
+    for dim, counter in pairs.items():
+        if not counter:
+            continue
+        say('  %s:' % dim)
+        for (a, b), n in sorted(counter.items(), key=lambda kv: (kv[0][0] == kv[0][1], -kv[1], kv[0])):
+            say('    %-24s -> %-24s %5d%s' % (a, b, n, '   (no change)' if a == b else ''))
+
+
+def status_is_stale(r):
+    """True when the call columns of a host say something the inventory may have overtaken: a failure, a call that was not
+    confirmed, or a step that was not done because the host was not registered yet."""
+    return (needs_attention(r) or r['hostAddStatus'].startswith('Add submitted')
+            or r['certUpdateStatus'].startswith('Not updated (host add') or r['certUpdateStatus'].startswith('Not done')
+            or r['filesetStatus'].startswith('Not done'))
+
+
+def compose_detail(r, do_fileset):
+    """The detail column of a host whose call status the inventory has overtaken, in time order:
+    'Final inventory state: <state at the last read>; <what the polls and the monitor did, oldest first>; <the original detail>'.
+    A step sent after the last read is marked '(sent after the last read)', so a state that predates it is not mistaken for the
+    result. The final inventory read after the last step updates the state, and the note drops the marker."""
+    parts = [str(r.get('finalHostState') or '')]
+    if reg_of(r):
+        parts.append(r.get('finalRbsState') or 'unknown')
+        if do_fileset:
+            parts.append(r.get('finalFileset') or '')
+    text = 'Final inventory state: ' + ', '.join(p for p in parts if p)
+    notes = r.get('_notes') or []
+    if notes:
+        text += '; history: ' + '; '.join(notes)
+    if r.get('_detail0'):
+        text += '; ' + r['_detail0']
+    return text
+
+
+def update_details(rows, do_fileset):
+    for r in rows:
+        if r.get('finalHostState') and (r.get('_notes') or (monitor_tracked(r) and status_is_stale(r))):
+            r['detail'] = compose_detail(r, do_fileset)
+
+
+def monitor_outstanding(rows, poll, do_cert, do_fileset, cert_sent, fileset_sent):
+    """What is still outstanding, as four lists: certificate updates to send (registered, not CONNECTED), filesets to create
+    (CONNECTED, no fileset), hosts that are waiting (not registered yet, or in a state that settles by itself), and hosts held back
+    this poll because their own call in the run was not confirmed and may still finish (they are sent from poll 2). The monitor
+    sends each step to a host at most once."""
+    cert, fileset, waiting, deferred = [], [], [], []
+    for r in rows:
+        if not monitor_tracked(r) or view_complete(view_final(r), do_cert, do_fileset):
+            continue
+        reg, state, has = view_final(r)
+        key = ikey(r['host'])
+        if not reg or not r.get('hostId'):
+            waiting.append(r)
+        elif do_cert and state not in IN_PROGRESS_STATES and key not in cert_sent:
+            (deferred if (poll == 1 and r['certUpdateStatus'].startswith('Update not confirmed')) else cert).append(r)
+        elif do_fileset and state == 'CONNECTED' and has == 'No fileset' and key not in fileset_sent:
+            (deferred if (poll == 1 and r['filesetStatus'].startswith('Create not confirmed')) else fileset).append(r)
+        else:
+            waiting.append(r)
+    return cert, fileset, waiting, deferred
+
+
+def action_note(kind, status):
+    if kind == 'cert':
+        return {'Update requested': 'certificate update requested', 'Update failed': 'certificate update failed'}.get(
+            status, 'certificate update sent, not confirmed')
+    return {'Created': 'fileset created', 'Create failed': 'fileset creation failed'}.get(status, 'fileset creation sent, not confirmed')
+
+
+def monitor_send(ctx, kind, rows, cluster_id, template_id, poll, sent):
+    """Send one step to the outstanding hosts with the same calls as the run (batches of --batch-size, --batch-delay-sec between
+    them, one host per call with --cdm-api). The calls work on copies of the rows, so the original status columns stay as the run
+    left them, and what happened is written to the detail column."""
+    proxies = [{'host': r['host'], 'hostId': r['hostId'], 'certUpdateStatus': 'To be updated', 'filesetStatus': 'To be created',
+                'detail': '', 'filesetId': ''} for r in rows]
+    what = 'certificate update' if kind == 'cert' else 'fileset creation'
+    say('Monitor poll %d: sending the %s to %d host(s) that are outstanding' % (poll, what, len(rows)), 'cyan')
+    step_start = time.monotonic()
+    if kind == 'cert':
+        (cdm_refresh_hosts if ctx.args.cdm_api else update_certs)(ctx, proxies)
+    elif ctx.args.cdm_api:
+        cdm_create_filesets(ctx, proxies, template_id)
+    else:
+        create_filesets(ctx, proxies, cluster_id, template_id)
+    for r, p in zip(rows, proxies):
+        status = p['certUpdateStatus'] if kind == 'cert' else p['filesetStatus']
+        failed = status in ('Update failed', 'Create failed')
+        if not failed:
+            sent.add(ikey(r['host']))
+        note = 'poll %d: %s (sent after that read)' % (poll, action_note(kind, status))
+        if failed and p.get('detail'):
+            note += ' (%s)' % p['detail'][:160]
+        r['_notes'].append(note)
+    say('Monitor %s step finished%s' % (what, took(step_start)), 'cyan')
+
+
+def wait_for_next_poll(ctx):
+    interval = ctx.args.monitor_interval_sec
+    at = (datetime.now() + timedelta(seconds=interval)).strftime('%H:%M:%S')
+    say('Next poll in %s (at %s). Press Ctrl+C at any time to stop monitoring: the status CSV is saved after every poll.'
+        % (format_duration(interval), at), 'cyan')
+    time.sleep(interval)
+
+
+def incomplete_reason(r, do_cert, do_fileset):
+    reg, state, has = view_final(r)
+    if not reg:
+        return 'not registered on the cluster (%s)' % (r.get('finalHostState') or 'no final state')
+    if do_cert and state != 'CONNECTED':
+        return 'RBS state %s' % (state or 'unknown')
+    if do_fileset and has != 'Has fileset':
+        return 'no fileset yet'
+    return ''
+
+
+def print_monitor_results(rows, poll, stop_reason, do_cert, do_fileset):
+    tracked = [r for r in rows if monitor_tracked(r)]
+    left = [r for r in tracked if not view_complete(view_final(r), do_cert, do_fileset)]
+    say('')
+    say('Monitor finished after %d poll(s): %s' % (poll, stop_reason), 'cyan')
+    say('  Complete: %d of %d host(s)' % (len(tracked) - len(left), len(tracked)), 'green' if not left else None)
+    if left:
+        say('  Not complete: %d host(s), by reason:' % len(left), 'yellow')
+        for reason, n in sorted(Counter(incomplete_reason(r, do_cert, do_fileset) for r in left).items(), key=lambda kv: (-kv[1], kv[0])):
+            say('    %5d  %s' % (n, reason), 'yellow')
+        shown = ', '.join(str(r['host']) for r in left[:PLAN_LIST_LIMIT])
+        say('  %s%s' % (shown, (' ... and %d more, see the CSV' % (len(left) - PLAN_LIST_LIMIT)) if len(left) > PLAN_LIST_LIMIT else ''), 'yellow')
+        say('  Rerun the same command later to continue (hosts that are complete are skipped), or check the detail column of the status CSV.', 'yellow')
+
+
+def monitor_status(ctx, rows, cluster_id, cluster_name, template_id, do_cert, do_fileset):
+    """Poll the inventory until nothing improves. Poll 1 comes right after the calls. Each poll fills the final columns and the
+    detail column, prints how much changed (poll 1: since the original state, later polls: since the last poll), and sends what is
+    still outstanding in batches. Stops when every host is complete, or when none of the registered / CONNECTED / fileset counts
+    went up for --monitor-retries polls in a row (3, so 15 minutes at the 5 minute interval). Any increase starts that count again,
+    and so does a poll right after the monitor sent calls or held some back, since those need a poll to show their effect.
+    Ctrl+C stops it at any time. Returns the exit code."""
+    args = ctx.args
+    interval = args.monitor_interval_sec
+    say('')
+    say('Monitoring status (--monitor-status): the inventory is read now, and again every %s. It stops when everything is complete, or when the counts '
+        'have not gone up for %d polls in a row (%s of checking).' % (format_duration(interval), args.monitor_retries, format_duration(args.monitor_retries * interval)), 'cyan')
+    say('  Each poll fills the final columns, then sends what is still outstanding in batches of %d: a certificate update to registered hosts' % args.batch_size)
+    say('  that are not CONNECTED, and the fileset to CONNECTED hosts that lack it (each at most once per host). Press Ctrl+C at any time to stop.')
+    orig = monitor_counts(rows, view_orig, do_cert, do_fileset)
+    keys = ['registered', 'connected'] + (['fileset'] if do_fileset else [])
+    cert_sent = (ctx.incycle or {}).get('cert_sent') or set()           # what the polls of the registration step already sent
+    fileset_sent = (ctx.incycle or {}).get('fileset_sent') or set()    # is not sent again
+    prev = None
+    held = False            # the monitor sent calls or held some back at the last poll: that poll's effect needs time to show
+    quiet = 0               # polls in a row with no increase in the registered, CONNECTED or fileset counts
+    retries = args.monitor_retries
+    poll = 0
+    failures = 0
+    stop_reason = 'stopped'
+    interrupted = False
+    try:
+        while True:
+            say('Monitor poll %d: reading the inventory%s...' % (poll + 1, ' from the CDM cluster' if args.cdm_api else ''))
+            started = time.monotonic()
+            try:
+                inventory = cdm_inventory(ctx, template_id) if args.cdm_api else get_inventory(ctx, cluster_id)
+            except Exception as exc:
+                failures += 1
+                say('  The inventory could not be read (%d of 3 tries): %s' % (failures, exc), 'red')
+                if failures >= 3:
+                    stop_reason = 'the inventory could not be read three times in a row'
+                    break
+                wait_for_next_poll(ctx)
+                continue
+            failures = 0
+            poll += 1
+            say('Monitor poll %d: inventory read%s' % (poll, took(started)))
+            apply_inventory(rows, inventory, cluster_id, cluster_name, template_id)
+            cur = monitor_counts(rows, view_final, do_cert, do_fileset)
+            print_poll(poll, cur, orig if prev is None else prev, 'the original state' if prev is None else 'the last poll', cluster_name, do_fileset)
+            if prev is None:
+                print_transitions(rows, do_fileset)
+            update_details(rows, do_fileset)
+            write_output(ctx, rows)
+            if cur['complete'] == cur['total']:
+                stop_reason = 'every host is complete'
+                break
+            if prev is not None:
+                if any(cur[k] > prev[k] for k in keys):
+                    quiet = 0
+                elif held:
+                    quiet = 0   # no verdict yet: the calls sent at the last poll need a poll to show their effect
+                else:
+                    quiet += 1
+                    if quiet >= retries:
+                        stop_reason = 'no increase in the registered, CONNECTED or fileset counts for %d poll(s) in a row (%s of checking)' % (
+                            quiet, format_duration(quiet * interval))
+                        break
+                    say('No increase since the last poll (%d of %d in a row before the monitor stops, %s of checking so far). Any increase starts the count again.'
+                        % (quiet, retries, format_duration(quiet * interval)), 'yellow')
+            cert, fileset, waiting, deferred = monitor_outstanding(rows, poll, do_cert, do_fileset, cert_sent, fileset_sent)
+            say('Outstanding: %d certificate update(s) to send, %d fileset(s) to create, %d waiting (not registered yet, or settling), '
+                '%d held back until the next poll (their own call may still finish)' % (len(cert), len(fileset), len(waiting), len(deferred)))
+            sent_calls = False
+            if cert:
+                monitor_send(ctx, 'cert', cert, cluster_id, template_id, poll, cert_sent)
+                sent_calls = True
+            if fileset:
+                monitor_send(ctx, 'fileset', fileset, cluster_id, template_id, poll, fileset_sent)
+                sent_calls = True
+            held = sent_calls or bool(deferred)
+            update_details(rows, do_fileset)
+            write_output(ctx, rows)
+            prev = cur
+            wait_for_next_poll(ctx)
+    except KeyboardInterrupt:
+        interrupted = True
+        stop_reason = 'stopped with Ctrl+C'
+        update_details(rows, do_fileset)
+        write_output(ctx, rows)
+    print_monitor_results(rows, poll, stop_reason, do_cert, do_fileset)
+    if interrupted:
+        return 130
+    tracked_left = any(monitor_tracked(r) and not view_complete(view_final(r), do_cert, do_fileset) for r in rows)
+    untouched = any((not monitor_tracked(r)) and needs_attention(r) for r in rows)
+    return 1 if (tracked_left or untouched) else 0
 
 
 ### CHANGES ###
@@ -1438,6 +1931,11 @@ def register_hosts(ctx, rows, cluster_id):
         % (timeout, format_duration(timeout)))
     for number, batch in enumerate(calls, 1):
         pause_before_batch(ctx, number, len(calls), 'registration')
+        incycle_poll(ctx)
+        batch = incycle_skip_registered(ctx, batch)
+        if not batch:
+            say('  Registration call %d/%d: every host of this batch was found registered, nothing to send.' % (number, len(calls)))
+            continue
         announce_registration_batch(number, len(calls), batch, len(rows), ctx.args.batch_size, timeout,
                                     ctx.args.batch_delay_sec, 'RSC async')
         started = time.monotonic()
@@ -1597,6 +2095,11 @@ def print_usage_summary():
     say('  The steps run in this order: register hosts, update certificates, create the fileset. After the last change a fresh')
     say('  inventory is read (a snapshot, not a wait) and the status CSV gets each host final RBS state and whether it has the fileset.')
     say('  --force-rbs-update updates the certificate of every listed host on the cluster, CONNECTED or not.')
+    say('  --monitor-status: after the calls, poll the inventory every 5 minutes (--monitor-interval-sec), fill in the final state, send what is')
+    say('  still outstanding (certificate update to registered hosts that are not CONNECTED, fileset to CONNECTED hosts without it) and stop when')
+    say('  the registered / CONNECTED / fileset counts have not gone up for 3 polls in a row (--monitor-retries, 15 minutes). No other time limit:')
+    say('  press Ctrl+C at any time, the CSV is saved after every poll. While hosts are being registered it also reads the inventory every 15 minutes')
+    say('  (--register-poll-interval-sec) and gives the hosts it finds registered their certificate update and fileset right away.')
     say('  Hosts are registered with the asynchronous call: RSC registers them in the background. A host that does not come back with its id')
     say('  is marked submitted and gets its certificate update and fileset on a rerun.')
     say('  --cdm-api (with --cluster-name, the node address is read from RSC) does the whole run through the CDM REST API instead of RSC:')
@@ -1642,6 +2145,10 @@ def build_parser():
     parser.add_argument('--verify-ssl', action='store_true', help='Verify the TLS certificate. Off by default, so self-signed certificates work.')
     parser.add_argument('--dry-run', action='store_true', help='Show the plan and write the status CSV (it shows what WOULD be done), but send nothing to RSC or the cluster. No final check is made.')
     parser.add_argument('--skip-confirm', action='store_true', help='Skip the confirmation prompt (y or yes).')
+    parser.add_argument('--monitor-status', action='store_true', help='After the calls, do not stop at one final inventory check: poll the inventory and follow the hosts until they settle. Many calls time out, so a call often does not show what really happened. Each poll fills the final columns and the detail column ("Final inventory state: ...", the original status columns are not changed), prints how many hosts are registered, CONNECTED and have the fileset (poll 1 against the original state, later polls against the last poll), and sends what is still outstanding in batches: a certificate update to registered hosts that are not CONNECTED and the fileset to CONNECTED hosts that lack it, each at most once per host. If hosts are still not complete it waits --monitor-interval-sec and polls again, and it stops when none of the three counts went up for --monitor-retries polls in a row (3, about 15 minutes; an increase, or a poll right after the monitor sent calls, starts the count again). There is no time limit: press Ctrl+C at any time to stop, the status CSV is saved after every poll. The exit code is 0 when every host is complete, 1 if not, 130 on Ctrl+C. Ignored with --dry-run.')
+    parser.add_argument('--register-poll-interval-sec', type=int, default=DEFAULT_REGISTER_POLL, help='With --monitor-status: while hosts are being registered, read the inventory (this cluster only) between two registration calls once this many seconds have passed since the last read. Hosts found registered get their certificate update (if DISCONNECTED) and their fileset (if CONNECTED and without it) right away, and are left out of the registration calls still to send. The check happens before a call, so it can be a few minutes late when calls are slow. Default: 900 (15 minutes).')
+    parser.add_argument('--monitor-retries', type=int, default=DEFAULT_MONITOR_RETRIES, help='With --monitor-status: how many polls in a row with no increase in the registered, CONNECTED or fileset counts before the monitor stops. Default: 3, so about 15 minutes of checking at the 5 minute interval. Any increase starts the count again, and so does a poll right after the monitor sent calls or held some back.')
+    parser.add_argument('--monitor-interval-sec', type=int, default=DEFAULT_MONITOR_INTERVAL, help='With --monitor-status: seconds to wait between inventory polls, counted from the end of one poll (and of the calls it sent) to the next read. Default: 300 (5 minutes).')
     return parser
 
 
@@ -1663,6 +2170,14 @@ def run(ctx):
         die('--batch-size must be 1 or greater.')
     if args.batch_delay_sec < 0:
         die('--batch-delay-sec must be 0 or greater.')
+    if args.monitor_interval_sec < 1:
+        die('--monitor-interval-sec must be 1 or greater.')
+    if args.monitor_retries < 1:
+        die('--monitor-retries must be 1 or greater.')
+    if args.register_poll_interval_sec < 1:
+        die('--register-poll-interval-sec must be 1 or greater.')
+    if args.monitor_status and args.dry_run:
+        say('--monitor-status is ignored with --dry-run, nothing is sent.', 'yellow')
     for flag, value in (('--timeout-sec', args.timeout_sec), ('--register-host-timeout-sec', args.register_host_timeout_sec),
                         ('--update-rbs-timeout-sec', args.update_rbs_timeout_sec),
                         ('--create-fileset-timeout-sec', args.create_fileset_timeout_sec)):
@@ -1754,6 +2269,8 @@ def run_after_login(ctx, names, only, do_register, do_cert, do_fileset, steps):
 
     rows, groups = classify_hosts(inventory, names, cluster_id, cluster_name, template_id, template_name, steps,
                                   args.force_rbs_update)
+    if args.monitor_status:
+        snapshot_originals(rows, do_fileset)
     new_rows = groups['new']
     cert_rows = [r for r in rows if r['certUpdateStatus'] == 'To be updated']
     fileset_rows = (new_rows + groups['needs_fileset']) if do_fileset else []
@@ -1769,6 +2286,11 @@ def run_after_login(ctx, names, only, do_register, do_cert, do_fileset, steps):
         say('  Fileset template:         %s' % template_name)
     say('  Hosts listed:             %d' % len(names))
     say('  Pause between batches:    %s' % (('%ds before each batch after the first in a step (--batch-delay-sec)' % args.batch_delay_sec) if args.batch_delay_sec else 'none (--batch-delay-sec 0)'))
+    if args.monitor_status:
+        say('  Registration polls:       every %s during the registration step: hosts found registered get their certificate update and fileset right away (--register-poll-interval-sec)'
+            % format_duration(args.register_poll_interval_sec))
+        say('  Monitor:                  after the calls, poll the inventory every %s until complete, or until the counts have not gone up for %d polls in a row (--monitor-status, Ctrl+C stops it)'
+            % (format_duration(args.monitor_interval_sec), args.monitor_retries))
     say('  Wait per call:            %s (change with --timeout-sec, or a step flag, see --help)' % ', '.join(
         '%s %s' % (label, format_duration(ctx.timeouts[key])) for label, key, on in (
             ('register', 'register', do_register), ('certificate', 'cert', do_cert), ('fileset', 'fileset', do_fileset)) if on))
@@ -1852,15 +2374,19 @@ def run_after_login(ctx, names, only, do_register, do_cert, do_fileset, steps):
         if new_rows:
             say('Registering %d host(s) to %s' % (len(new_rows), cluster_name), 'cyan')
             step_start = time.monotonic()
+            begin_incycle(ctx, new_rows, rows, cluster_id, cluster_name, template_id, do_cert, do_fileset)
             if args.cdm_api:
                 cdm_register_hosts(ctx, new_rows, cluster_id)
             else:
                 register_hosts(ctx, new_rows, cluster_id)
             say('Registration step finished%s' % took(step_start), 'cyan')
+            if ctx.incycle:
+                incycle_poll(ctx, force=True)   # one more read right after the last registration call
             write_output(ctx, rows)
         if do_cert:
             cert_ready = [r for r in cert_rows if r['certUpdateStatus'] == 'To be updated' and r['hostId']
-                          and r['hostAddStatus'] in ('Added', 'Already added')]
+                          and r['hostAddStatus'] in ('Added', 'Already added', 'Added (found registered by a poll)')
+                          and ikey(r['host']) not in ((ctx.incycle or {}).get('cert_sent') or set())]
             if cert_ready:
                 say('Updating the certificate of %d host(s)' % len(cert_ready), 'cyan')
                 step_start = time.monotonic()
@@ -1871,7 +2397,8 @@ def run_after_login(ctx, names, only, do_register, do_cert, do_fileset, steps):
                 say('Certificate step finished%s' % took(step_start), 'cyan')
                 write_output(ctx, rows)
         if do_fileset:
-            ready = [r for r in fileset_rows if r['filesetStatus'] == 'To be created' and r['hostId']]
+            ready = [r for r in fileset_rows if r['filesetStatus'] == 'To be created' and r['hostId']
+                     and ikey(r['host']) not in ((ctx.incycle or {}).get('fileset_sent') or set())]
             if ready:
                 say('Creating the fileset on %d host(s)' % len(ready), 'cyan')
                 step_start = time.monotonic()
@@ -1896,9 +2423,13 @@ def run_after_login(ctx, names, only, do_register, do_cert, do_fileset, steps):
         return 130
 
     write_output(ctx, rows)
-    # The final step: a fresh inventory, then the status CSV is updated with what RSC shows now. Only when this run
-    # sent something, since otherwise nothing could have changed.
-    if to_change:
+    monitor_code = None
+    if args.monitor_status:
+        # --monitor-status replaces the single final check: it reads the inventory itself, as often as it takes
+        monitor_code = monitor_status(ctx, rows, cluster_id, cluster_name, template_id, do_cert, do_fileset)
+    elif to_change:
+        # The final step: a fresh inventory, then the status CSV is updated with what RSC shows now. Only when this run
+        # sent something, since otherwise nothing could have changed.
         try:
             if final_check(ctx, rows, cluster_id, cluster_name, template_id):
                 write_output(ctx, rows)
@@ -1907,6 +2438,8 @@ def run_after_login(ctx, names, only, do_register, do_cert, do_fileset, steps):
     say('Total run time: %s' % format_duration(time.monotonic() - ctx.start), 'cyan')
     print_summary(ctx, rows)
     print_final_summary(rows)
+    if monitor_code is not None:
+        return monitor_code
     return 1 if any(needs_attention(r) for r in rows) else 0
 
 
