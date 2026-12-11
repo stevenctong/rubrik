@@ -18,24 +18,32 @@ a host that is only a SQL host, or only a fileset host, is skipped (with the rea
 Author: Steven Tong
 GitHub: stevenctong
 Date: 11/17/26
-Updated: 12/11/26 (SQL Availability Groups are assigned at the AG)
+Updated: 12/12/26 (SQL Availability Groups are assigned at the AG, SQL FCIs at the FCI, host-type-aware AG database listing)
 
 Requires Python 3.9+ and the 'requests' package.
 
 How it works
 - Finds the objects on the listed hosts, live from RSC or from an inventory CSV (--inventory-csv).
-- SQL: Availability Groups (AGs). A database in an AG is protected at the AG, not at the instance. For each SQL host found
-  live from RSC the script lists the host's databases and takes the AG from each database's logical path (the same lookup as
-  powershell/RSC/Check-Assign-SLA-SQL-AG.ps1), then reads each AG from RSC for its own SLA state, so an AG already on the target
-  SLA is skipped (AlreadyOnTarget) and one with a pending SLA is skipped (SkippedPending), like any other object. What a host gets:
-    only AG databases      the AG(s), not the SQL instance(s)
-    no AG databases        the SQL instance(s), as before
-    databases in and out   the AG(s) and the SQL instance(s), so the databases outside the AG are protected too
-  An AG that several hosts reach (every replica host sees it) is assigned once, under the first host that reaches it, and its row
-  lists the hosts (agInfo column of the Apply CSV). The object column reads 'AG: <name>'. The plan shows, per host, how many
-  databases are in an AG and what will be assigned. --skip-ag-check turns this off and assigns instances only, as before.
-  It does not apply to --inventory-csv (the inventory has no AG rows) or to filesets.
-  For filesets, each host must have the fileset template (--fileset-name or --fileset-template-id)
+- SQL: what the SLA is assigned to. A SQL host can be protected at the host's instance, at an Availability Group (AG) or at a Failover
+  Cluster Instance (FCI). Each is an object in the run, with its own SLA state read from RSC, so the same rules apply to all of
+  them: one already on the target SLA is skipped (AlreadyOnTarget), one with a pending SLA is skipped (SkippedPending), one on a
+  different SLA is reassigned, and the rest are assigned in batches and polled. What a listed host gets, live from RSC:
+    a node of an FCI                the FCI (plus any instance of its own). No AG check: an AG is not expected under an FCI
+    only AG databases               the AG(s), not the SQL instance(s)
+    databases in and outside an AG  the AG(s) and the SQL instance(s), so the databases outside the AG are protected too
+    no AG databases                 the SQL instance(s), as before
+  An object that several listed hosts reach (every replica of an AG, every node of an FCI) is assigned once, under the first host
+  that reaches it. Its row lists the hosts (agInfo column of the Apply CSV), and a later host with nothing of its own left is
+  recorded as CoveredByAg (not a failure). The object column reads 'AG: <name>' or 'FCI: <name>'. The plan shows, per host, what
+  will be assigned.
+  Availability Groups: the script lists the host's databases and takes the AG from each database's logical path (the same lookup as
+  powershell/RSC/Check-Assign-SLA-SQL-AG.ps1), then reads each AG from RSC. --skip-ag-check turns it off.
+  Failover Cluster Instances: in RSC an FCI is a WindowsCluster above its node hosts. Its SQL instance(s) sit under the cluster, not
+  under any node, so a node used to be skipped as 'SQL host has no SQL instances'. At the start of the SQL pass the script reads the
+  FCI inventory once (the FCIs on --cluster-name, with their node hosts, instances and SLA state). A listed node comes back into the
+  run with the FCI as its object, even if only one of the FCI's nodes is listed. --skip-fci-check turns it off.
+  Neither applies to --inventory-csv (the inventory has no AG or FCI rows) or to filesets.
+- Filesets: each host must have the fileset template (--fileset-name or --fileset-template-id)
   applied. The template must already exist and is never created or changed. Hosts that do not have
   it get it applied with bulkCreateFilesets (one call per cluster, after confirmation).
 - Skips what it cannot or should not change, says which and why, and carries on with the rest: a host that
@@ -129,8 +137,9 @@ Debug (--debug, SQL pass, read-only)
   and the raw response). The host files include each host's rbsState. The run then continues
   as normal, so add --dry-run to look without changing any SLA.
 
-Apply CSV columns: the PowerShell script's columns, plus rbsState after hostStatus and agInfo after objectId (blank unless the object
-is an Availability Group: the hosts it was reached through and the databases seen).
+Apply CSV columns: the PowerShell script's columns, plus rbsState after hostStatus and agInfo after objectId. agInfo is blank unless the
+object is an Availability Group (the listed hosts it was reached through and the databases seen) or an FCI (the listed hosts it was reached
+through, its node hosts and its instances). Their object column reads 'AG: <name>' or 'FCI: <name>'.
 
 Statuses in the Apply CSV
   Applied          SLA assigned and RSC shows it
@@ -146,7 +155,7 @@ Statuses in the Apply CSV
   SkippedAmbiguous    more than one host has the name, skipped
   SkippedNoTemplate   fileset template missing or not unique on the host's cluster, skipped
   NotInInventory      host is not in the --inventory-csv, skipped
-  CoveredByAg         SQL host whose only Availability Group(s) are assigned through another host in this run (not a failure)
+  CoveredByAg         SQL host whose only Availability Group(s) or FCI are assigned through another host in this run (not a failure)
 
 Examples (add --dry-run to any of them to see the plan without changing any SLA)
 
@@ -341,12 +350,15 @@ Q_SQL_HOST_INSTANCES = '''query MssqlHostInstancesQuery($first: Int!, $after: St
 
 # The databases of a SQL host. A database in an Availability Group (AG) has the AG in its logicalPath (objectType
 # MssqlAvailabilityGroup, with the AG's id in fid). The SLA of an AG is read from the AG itself, see Q_AVAILABILITY_GROUP.
-Q_SQL_HOST_DATABASES = '''query MssqlHostDatabasesQuery($id: UUID!, $typeFilter: [HierarchyObjectTypeEnum!], $first: Int, $after: String) {
+# __HOST_TYPE__ is the GraphQL type the SQL host lookup returned (PhysicalHost on RSC-P, MssqlHost on RSC), see SQL_HOST_TYPES. A fragment on
+# the wrong type matches nothing and the host would look as if it had no AG. The filter leaves out archived, mounted and log-shipping
+# secondary databases, as the RSC UI does.
+Q_SQL_HOST_DATABASES = '''query MssqlHostDatabasesQuery($id: UUID!, $typeFilter: [HierarchyObjectTypeEnum!], $filter: [Filter!], $first: Int, $after: String) {
     hierarchyObject(fid: $id) {
       id
       name
-      ... on MssqlHost {
-        databaseDescendantConnection: descendantConnection(typeFilter: $typeFilter, first: $first, after: $after) {
+      ... on __HOST_TYPE__ {
+        databaseDescendantConnection: descendantConnection(typeFilter: $typeFilter, filter: $filter, first: $first, after: $after) {
           edges {
             node {
               id
@@ -387,6 +399,58 @@ Q_AVAILABILITY_GROUP = '''query MssqlAvailabilityGroupQuery($fid: UUID!) {
       cluster {
         id
         name
+      }
+    }
+  }'''
+
+# SQL Failover Cluster Instances (FCIs). In RSC an FCI is a WindowsCluster object above its node hosts: its SQL instance(s) sit under the
+# cluster, not under any one host, and the SLA is set on the cluster. One query returns every FCI with its node hosts and its own SLA
+# state (same query as the RSC UI, trimmed to the fields used).
+Q_FCI_INVENTORY = '''query MssqlFailoverClusterInventoryQuery($first: Int!, $after: String, $filter: [Filter!], $instanceDescendantFilter: [Filter!]) {
+    mssqlTopLevelDescendants(after: $after, first: $first, filter: $filter, sortBy: NAME, sortOrder: ASC, typeFilter: [WindowsCluster]) {
+      edges {
+        cursor
+        node {
+          id
+          name
+          objectType
+          slaAssignment
+          effectiveSlaDomain {
+            id
+            name
+          }
+          ... on CdmHierarchyObject {
+            pendingSla {
+              id
+              name
+            }
+            cluster {
+              id
+              name
+            }
+          }
+          ... on WindowsCluster {
+            hosts {
+              id
+              name
+            }
+            instanceDescendantConnection: descendantConnection(filter: $instanceDescendantFilter, typeFilter: [MssqlInstance]) {
+              count
+              nodes {
+                ... on MssqlInstance {
+                  id
+                  name
+                  networkName
+                  activeNode
+                }
+              }
+            }
+          }
+        }
+      }
+      pageInfo {
+        endCursor
+        hasNextPage
       }
     }
   }'''
@@ -532,6 +596,7 @@ class Ctx(object):
         self.assign_log_cluster = ''
         self.assign_log_target = ''
         self.ag_notes = []      # per SQL host: what the Availability Group check found (set by resolve_live_sql)
+        self.fci_notes = []     # per listed host that is an FCI node: what the FCI check found (set by resolve_live_sql)
 
     def executed_column(self):
         """Host CSV column this pass writes: 'executed_sql' or 'executed_fileset'."""
@@ -830,8 +895,17 @@ def new_filesets_on_cluster(ctx, cluster_id, definitions):
     return invoke_rsc(ctx, Q_BULK_CREATE_FILESETS, {'clusterUuid': cluster_id, 'definitions': defs})
 
 
+def host_type_name(ctx):
+    """The GraphQL type of the SQL hosts of this RSC: what the host lookup settled on (PhysicalHost on RSC-P, MssqlHost on RSC)."""
+    for type_filter, fragment_type, _ in SQL_HOST_TYPES:
+        if type_filter == ctx.sql_host_type:
+            return fragment_type
+    return SQL_HOST_TYPES[0][1]
+
+
 def get_host_database_ags(ctx, host_id):
-    """The databases of one SQL host and, for the ones in an Availability Group, the AG. Returns (total database count, a dict
+    """The databases of one SQL host (not archived, not mounted, not a log-shipping secondary, as the RSC UI lists them) and, for the
+    ones in an Availability Group, the AG. Returns (total database count, a dict
     AG id -> {'id', 'name', 'databases': [database names]}). A database flagged as in an AG whose logical path has no AG is
     counted as not in an AG, and listed in the second part of the return value for the warning."""
     ags = {}
@@ -839,10 +913,13 @@ def get_host_database_ags(ctx, host_id):
     odd = []
     after = None
     while True:
-        variables = {'id': host_id, 'typeFilter': ['Mssql'], 'first': 1000}
+        variables = {'id': host_id, 'typeFilter': ['Mssql'], 'first': 1000, 'filter': [
+            {'field': 'IS_LOG_SHIPPING_SECONDARY', 'texts': ['false']}, {'field': 'IS_MOUNT', 'texts': ['false']},
+            {'field': 'IS_ARCHIVED', 'texts': ['false']}]}
         if after:
             variables['after'] = after
-        data = invoke_rsc(ctx, Q_SQL_HOST_DATABASES, variables)['data']
+        query = Q_SQL_HOST_DATABASES.replace('__HOST_TYPE__', host_type_name(ctx))
+        data = invoke_rsc(ctx, query, variables)['data']
         connection = dig(data, 'hierarchyObject', 'databaseDescendantConnection') or {}
         for edge in connection.get('edges') or []:
             node = (edge or {}).get('node') or {}
@@ -877,10 +954,15 @@ def add_availability_groups(ctx, host_objs):
       both                the AG(s) and the instance(s)
     An AG is an object like an instance: it goes in the host's 'instances' list, so the decision (already on the target, pending, assign),
     the batching, the polling and the Apply CSV treat it the same way. An AG that several hosts reach is assigned once, under the first
-    host that reaches it, and the other hosts are listed in its row. Returns the list of host notes for the plan."""
+    host that reaches it, and the other hosts are listed in its row. A host that is a node of an FCI is left out (add_failover_clusters ran
+    first and gave it the FCI): an AG is not expected under an FCI. Returns the list of host notes for the plan."""
     notes = []
     seen = {}
     for host in host_objs:
+        if host.get('fci'):
+            continue        # a node of an FCI: the FCI is assigned (see add_failover_clusters). An AG is not expected under an FCI, so no AG check
+        if not host.get('id'):
+            continue
         try:
             total, ags, odd = get_host_database_ags(ctx, host['id'])
         except Exception as exc:
@@ -926,6 +1008,7 @@ def add_availability_groups(ctx, host_objs):
         if not ag_objects and other == 0:
             # every AG of this host was already taken by an earlier host: nothing of its own to assign, but it is not a problem
             host['coveredByAg'] = ', '.join(unique_ordered(a['name'] for a in ags.values()))
+            host['coveredKind'] = 'Availability Group(s)'
         if other > 0:
             rule = 'both'
             text = '%d database(s) are in an AG (%s) and %d are not: the AG(s) and the instance(s) are assigned' % (ag_db, names, other)
@@ -956,9 +1039,135 @@ def print_ag_notes(notes):
         say('    %d host(s) have databases both in and outside an AG: they get the AG(s) and the instance(s), so the databases outside the AG are protected too.' % len(both), 'yellow')
 
 
+def get_fci_inventory(ctx):
+    """Every SQL Failover Cluster Instance (a WindowsCluster) on --cluster-name, with its node hosts and its own SLA state. One paginated
+    query, read once per run. Returns a list of dicts: id, name, hosts (node host names), hostIds (lower-case node name -> host id),
+    instances (names), clusterId, clusterName and node (the raw FCI node, which holds its SLA state)."""
+    variables = {
+        'first': PAGE_SIZE,
+        'filter': [
+            {'field': 'IS_RELIC', 'texts': ['false']},
+            {'field': 'IS_REPLICATED', 'texts': ['false']},
+            {'field': 'CLUSTER_ID', 'texts': [ctx.cluster_id]},
+        ],
+        'instanceDescendantFilter': [{'field': 'IS_ARCHIVED', 'texts': ['false']}],
+    }
+    out = []
+    for node in paginate(ctx, Q_FCI_INVENTORY, variables, 'mssqlTopLevelDescendants'):
+        if not node or not node.get('id'):
+            continue
+        cluster = node.get('cluster') or {}
+        instances = [n.get('name') for n in (dig(node, 'instanceDescendantConnection', 'nodes') or []) if n and n.get('name')]
+        out.append({
+            'id': node['id'], 'name': node.get('name') or node['id'],
+            'hosts': [h.get('name') for h in (node.get('hosts') or []) if h and h.get('name')],
+            'hostIds': {ikey(h.get('name')): h.get('id') for h in (node.get('hosts') or []) if h and h.get('name')},
+            'instances': instances, 'clusterId': cluster.get('id') or ctx.cluster_id, 'clusterName': cluster.get('name') or ctx.args.cluster_name,
+            'node': node,
+        })
+    return out
+
+
+def fci_object(fci, host_name, host_id, rbs):
+    """An FCI as an object like an instance, so the decision, batching, polling and the Apply CSV treat it the same way."""
+    node = fci['node']
+    obj = object_from_node(host_name, host_id, fci['clusterId'], fci['clusterName'], node, rbs)
+    obj['instanceName'] = 'FCI: %s' % fci['name']
+    obj['instanceId'] = fci['id']
+    obj['isFci'] = True
+    obj['agHosts'] = [host_name]          # the hosts of the run that reach this FCI (shown in the agInfo column)
+    obj['agDatabases'] = []
+    obj['fciNodes'] = list(fci['hosts'])
+    obj['fciInstances'] = list(fci['instances'])
+    return obj
+
+
+def add_failover_clusters(ctx, host_objs, skipped):
+    """Match the listed hosts to the FCIs they are nodes of, and put each FCI in the run as an object. The FCI inventory is read once.
+      a host that is a node of an FCI    the FCI is assigned (once, however many of its nodes are listed, even if only one is)
+      the same host also has instances   the instances (and AGs) are assigned as well
+      a host that has no instances of its own and was skipped for that (or not found as a SQL host) comes back into the run, since
+      its instances are under the FCI, with its host id from the FCI inventory (so Single apply mode makes one call per host)
+    The Availability Group check is not run on an FCI node (an AG is not expected under an FCI). A listed node whose FCI is assigned through
+    an earlier listed node has nothing of its own to assign: it is marked covered (not a failure). Returns the notes for the plan."""
+    notes = []
+    try:
+        fcis = get_fci_inventory(ctx)
+    except Exception as exc:
+        say('  Could not read the FCI inventory, so FCIs are not checked: %s' % str(exc)[:200], 'yellow')
+        return notes
+    by_host = {}
+    for f in fcis:
+        for h in f['hosts']:
+            by_host.setdefault(ikey(h), []).append(f)
+    say('  %d FCI(s) on cluster %s (%d node host(s))' % (len(fcis), ctx.args.cluster_name, len(by_host)))
+    objs = {ikey(h['name']): h for h in host_objs}
+    seen = {}
+    # the hosts of the run: the ones resolved, and the ones skipped because they have no instances (an FCI node) or were not found
+    reclaim = {ikey(x['host']): x for x in skipped if x['status'] in ('SkippedNoInstances', 'SkippedNotFound')}
+    order = [h['name'] for h in host_objs] + [x['host'] for x in skipped if x['status'] in ('SkippedNoInstances', 'SkippedNotFound')]
+    for name in order:
+        key = ikey(name)
+        mine = by_host.get(key)
+        if not mine:
+            continue
+        host = objs.get(key)
+        sk = reclaim.get(key)
+        if host is None:
+            # a skipped node host (no instances of its own: they are under the FCI): it comes back into the run with the FCI as its object,
+            # and with its host id from the FCI inventory
+            host = {'name': name, 'id': next((f['hostIds'].get(key) for f in mine if f['hostIds'].get(key)), None),
+                    'rbsState': (sk or {}).get('rbsState') or 'unknown', 'instances': []}
+            host_objs.append(host)
+            objs[key] = host
+            if sk is not None:
+                skipped.remove(sk)
+        fci_objs = []
+        shared = []
+        for f in mine:
+            if ikey(f['id']) in seen:
+                seen[ikey(f['id'])]['agHosts'].append(name)
+                shared.append(f['name'])
+                continue
+            obj = fci_object(f, name, host.get('id'), host.get('rbsState') or 'unknown')
+            seen[ikey(f['id'])] = obj
+            fci_objs.append(obj)
+        own = [o for o in host['instances'] if not o.get('isFci')]
+        had_own = bool(own)
+        host['instances'] = fci_objs + own
+        names = ', '.join(unique_ordered(f['name'] for f in mine))
+        if not fci_objs and not had_own:
+            host['coveredByAg'] = names       # reuse the covered-host status: its only object is assigned through an earlier host
+            host['coveredKind'] = 'FCI'
+        host['fci'] = names
+        text = 'node of FCI %s: the FCI is assigned' % names
+        if had_own:
+            text += ', and so are the host\'s own instance(s)/AG(s)'
+        if shared:
+            text += ' (%s also reached through another host, assigned once)' % ', '.join(unique_ordered(shared))
+        nodes_listed = ', '.join(unique_ordered(h for f in mine for h in f['hosts']))
+        text += '. FCI nodes: %s' % nodes_listed
+        notes.append({'host': name, 'fci': names, 'text': text, 'hadOwn': had_own})
+    return notes
+
+
+def print_fci_notes(notes, total_hosts):
+    """The FCI findings, one line per listed host that is an FCI node, in the plan."""
+    if not notes:
+        return
+    say('  Failover Cluster Instances (FCI):')
+    say('    %d of %d listed host(s) are nodes of an FCI (%d distinct FCI(s)). The SLA is assigned on the FCI, once, however many of its nodes are listed.' % (
+        len(notes), total_hosts, len(unique_ordered(n['fci'] for n in notes))))
+    for n in notes:
+        say('    %s: %s' % (n['host'], n['text']), 'yellow' if n['hadOwn'] else None)
+
+
 def ag_info_text(obj):
     """For the Apply CSV (agInfo column): for an Availability Group the hosts that reach it and its databases on them, blank for any other
     object."""
+    if obj.get('isFci'):
+        return 'FCI reached through host(s): %s; FCI nodes: %s; instances: %s' % (
+            ', '.join(obj.get('agHosts') or []), ', '.join(obj.get('fciNodes') or []), ', '.join(obj.get('fciInstances') or []))
     if not obj.get('isAg'):
         return ''
     dbs = obj.get('agDatabases') or []
@@ -1645,6 +1854,11 @@ def resolve_live_sql(ctx):
         instances = [object_from_node(node['name'], node['id'], cluster.get('id'), cluster.get('name'), n, rbs)
                      for n in instance_nodes]
         host_objs.append({'name': node['name'], 'id': node['id'], 'rbsState': rbs, 'instances': instances})
+    if not ctx.args.skip_fci_check:
+        say('Reading the SQL Failover Cluster Instance (FCI) inventory')
+        started = time.monotonic()
+        ctx.fci_notes = add_failover_clusters(ctx, host_objs, skipped)
+        say('FCI check done in %ds: %d listed host(s) are FCI nodes' % (round(time.monotonic() - started), len(ctx.fci_notes)))
     say('Resolved %d of %d SQL host(s), skipping %d' % (len(host_objs), len(ctx.host_names), len(skipped)),
         'yellow' if skipped else None)
     if host_objs and not ctx.args.skip_ag_check:
@@ -2117,7 +2331,8 @@ def build_parser():
     parser.add_argument('--timeout-sec', type=int, default=3600, help='Maximum seconds to wait for all objects to show the SLA, counted per pass. Default: 3600 (60 minutes). An object not confirmed by then is recorded as Timeout, which does not mean the assignment failed.')
     parser.add_argument('--csv-output-prefix', default='./rubrik_', help='Location and prefix for output files. The report name and timestamp are appended. The directory must exist. Default: ./rubrik_')
     parser.add_argument('--verify-ssl', action='store_true', help='Verify the TLS certificate. Off by default, so self-signed certificates work. With verification off the token and every API call could be intercepted, so add this on a network you do not trust.')
-    parser.add_argument('--skip-ag-check', action='store_true', help='SQL only: do not look for Availability Groups. By default the databases of every SQL host are checked, and a database in an AG gets the SLA on the AG (not on the instance). Use this to assign instances only, as before. Not used with --inventory-csv, which has no AG rows.')
+    parser.add_argument('--skip-fci-check', action='store_true', help='SQL only: do not read the SQL Failover Cluster Instance (FCI) inventory. By default one read finds the FCIs on --cluster-name, and a listed host that is a node of an FCI gets the SLA on the FCI (once, however many of its nodes are listed). Use this to assign instances only, as before: a node of an FCI is then skipped again as having no SQL instances. A node of an FCI is not checked for Availability Groups (an AG is not expected under an FCI). Not used with --inventory-csv, which has no FCI rows.')
+    parser.add_argument('--skip-ag-check', action='store_true', help='SQL only: do not look for Availability Groups. By default the databases of every SQL host are checked, and a database in an AG gets the SLA on the AG (not on the instance). Use this to assign instances only, as before. A node of an FCI is not checked (an AG is not expected under an FCI). Not used with --inventory-csv, which has no AG rows.')
     parser.add_argument('--debug', action='store_true', help='SQL pass only: before resolving hosts, get every SQL host RSC returns with no cluster filter and with the --cluster-name filter, compare with the listed hosts, and write the results to sql_debug_*.csv and sql_debug_raw-*.json (nothing is listed on screen). Read-only.')
     parser.add_argument('--dry-run', action='store_true', help='Show the plan and exit without changing any SLA. No Apply CSV is written. The host CSV (--host-csv-path) rbsState column is refreshed, since the run reads each host state.')
     parser.add_argument('--skip-confirm', action='store_true', help='Skip the confirmation prompt (y or yes).')
@@ -2405,6 +2620,8 @@ def run_pass(ctx, workload, target_spec):
     if ctx.workload == 'Fileset':
         say('  Fileset template:         %s' % ctx.fileset_name)
     print_plan_counts(ctx, host_objs, need_template_hosts, skipped_hosts, apply_objects, todo_objects, on_target_count, pending_count)
+    if ctx.workload == 'SQL' and ctx.fci_notes:
+        print_fci_notes(ctx.fci_notes, len(ctx.host_names) or len(host_objs))
     if ctx.workload == 'SQL' and ctx.ag_notes:
         print_ag_notes(ctx.ag_notes)
     skipped_pending_objs = [o for o in apply_objects if decision_by_id[ikey(o['instanceId'])] == 'SkippedPending']
@@ -2493,7 +2710,7 @@ def run_pass(ctx, workload, target_spec):
         host_log_rows.append({
             'workload': ctx.workload, 'host': ch['name'], 'status': 'CoveredByAg', 'templateApplied': False, 'objects': 0, 'slaAssigned': 0,
             'alreadyOnTarget': 0, 'skippedPending': 0, 'notAssigned': 0,
-            'detail': 'its only Availability Group(s) (%s) are assigned through another host in this run' % ch['coveredByAg'],
+            'detail': 'its only %s (%s) is assigned through another host in this run' % (ch.get('coveredKind') or 'Availability Group(s)', ch['coveredByAg']),
         })
     rbs_by_host_name = collect_rbs(host_objs, need_template_hosts, skipped_hosts)
     host_status_by_host = {h['host'].lower(): h['status'] for h in host_log_rows}
@@ -2522,7 +2739,7 @@ def run_pass(ctx, workload, target_spec):
         final_rows.append({'workload': ctx.workload, 'host': ch['name'], 'cluster': '', 'hostStatus': 'CoveredByAg',
                            'rbsState': ch.get('rbsState') or 'unknown', 'object': '', 'objectId': '', 'targetSla': target_spec['label'],
                            'assignMutation': args.assign_mutation, 'applyMode': args.apply_mode, 'status': 'CoveredByAg',
-                           'error': 'its only Availability Group(s) (%s) are assigned through another host in this run' % ch['coveredByAg']})
+                           'error': 'its only %s (%s) is assigned through another host in this run' % (ch.get('coveredKind') or 'Availability Group(s)', ch['coveredByAg'])})
     write_apply_csv(ctx, final_rows, APPLY_COLUMNS)
 
     # Record each host's last status and time in this workload's column of the host CSV
