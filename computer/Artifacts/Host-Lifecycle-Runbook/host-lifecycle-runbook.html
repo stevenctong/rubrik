@@ -546,11 +546,13 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <p>Assigns an SLA Domain to the SQL instances or filesets on a list of hosts in RSC. It is the apply-only Python port of the <code>-action Apply</code> path of <code>Set-SLA-SQL-Fileset.ps1</code>. The timing test and the inventory writers stay in the PowerShell script. This script can read the inventory CSVs they write (<code>--inventory-csv</code>). It works against RSC-P and RSC: it looks up SQL hosts as PhysicalHost (RSC-P) first, then as MSSQL_HOST (RSC), uses the first that returns hosts, and prints which one it used.</p>
 <p><code>--assign</code> picks the workload: <code>sqlOnly</code>, <code>filesetOnly</code> or <code>both</code>. With <code>both</code>, one host list is used for two independent passes, SQL first then filesets. Each pass has its own plan, its own confirmation and its own Apply CSV. A failure in one pass does not stop the other.</p>
 
-<h4>Availability Groups (SQL)</h4>
-<p>A database in an Availability Group (AG) is protected at the AG, not at the instance. This is on by default for the SQL pass. For each SQL host found live from RSC, the script lists the host's databases and takes the AG from each database's logical path. It then reads each AG from RSC for its own SLA, so an AG already on the target SLA is skipped (<code>AlreadyOnTarget</code>) and one with a pending SLA is skipped (<code>SkippedPending</code>), like any other object. An AG on a different SLA is reassigned.</p>
+<h4>What a SQL host is assigned: instances, Availability Groups and FCIs</h4>
+<p>A SQL host can be protected at its instance, at an Availability Group (AG) or at a Failover Cluster Instance (FCI). Each is an object in the run with its own SLA state, so the same rules apply: one already on the target SLA is skipped, one with a pending SLA is skipped, one on a different SLA is reassigned. Both checks are on by default for the SQL pass.</p>
+<p><strong>Availability Groups.</strong> A database in an AG is protected at the AG, not at the instance. For each SQL host found live from RSC, the script lists the host's databases and takes the AG from each database's logical path. It then reads each AG from RSC for its own SLA, so an AG already on the target SLA is skipped (<code>AlreadyOnTarget</code>) and one with a pending SLA is skipped (<code>SkippedPending</code>), like any other object. An AG on a different SLA is reassigned.</p>
 <div class="tablewrap"><table>
 <thead><tr><th>The host has</th><th>The SLA is assigned to</th></tr></thead>
 <tbody>
+<tr><td>A node of an FCI</td><td>The FCI (plus any instance of its own). No AG check on it: an AG is not expected under an FCI</td></tr>
 <tr><td>Only AG databases</td><td>The AG(s), not the instance</td></tr>
 <tr><td>No AG databases</td><td>The instance(s), as before</td></tr>
 <tr><td>Databases in and outside an AG</td><td>The AG(s) and the instance(s), so the databases outside the AG are protected too</td></tr>
@@ -560,6 +562,15 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <li>A host whose only AG is assigned through another host gets the status <code>CoveredByAg</code>. It is listed in both CSVs and is not a failure.</li>
 <li>The plan prints, per host, how many databases are in an AG and what will be assigned.</li>
 <li><code>--skip-ag-check</code> turns this off and assigns instances only, as before. It does not apply with <code>--inventory-csv</code> (the inventory has no AG rows) or to filesets.</li>
+</ul>
+<p><strong>Failover Cluster Instances.</strong> In RSC an FCI is a Windows cluster above its node hosts. Its SQL instance(s) sit under the cluster, not under any node, so a node used to be skipped as "SQL host has no SQL instances". Now:</p>
+<ul>
+<li>At the start of the SQL pass the script reads the FCI inventory once: the FCIs on <code>--cluster-name</code>, with their node hosts, instances and SLA state.</li>
+<li>A listed host that is a node of an FCI comes back into the run with the FCI as its object, even if only one of the FCI's nodes is listed. The FCI is assigned once, however many of its nodes are listed.</li>
+<li>If a node also has instances of its own, those are assigned too. A node is not checked for AGs.</li>
+<li>The <code>object</code> column reads <code>FCI: &lt;name&gt;</code>. The <code>agInfo</code> column lists the listed hosts that reached it, its nodes and its instances. A listed node whose FCI is assigned through an earlier node gets <code>CoveredByAg</code>.</li>
+<li><code>--skip-fci-check</code> turns this off: a node is then skipped again as having no SQL instances. It does not apply with <code>--inventory-csv</code> or to filesets.</li>
+<li>Run a first assignment on one test FCI and one test AG: the assignment of an SLA to an FCI or AG id follows the same call as an instance but has not been captured.</li>
 </ul>
 
 <h4>Inputs</h4>
@@ -589,7 +600,7 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <tr><td><code>hostStatus</code></td><td>Host result: Assigned, Partial, Failed, Unconfirmed, Skipped, or a skip status. Pending in the first write.</td></tr>
 <tr><td><code>rbsState</code></td><td>Host RBS connection state as RSC reports it (CONNECTED, DISCONNECTED, BADLY_CONFIGURED, UNAUTHORIZED ...), or <code>unknown</code>.</td></tr>
 <tr><td><code>object</code>, <code>objectId</code></td><td>The SQL instance, Availability Group (<code>AG: &lt;name&gt;</code>) or fileset and its id. Blank for a skipped host.</td></tr>
-<tr><td><code>agInfo</code></td><td>For an Availability Group: the hosts it was reached through and the databases seen. Blank for any other object.</td></tr>
+<tr><td><code>agInfo</code></td><td>For an Availability Group: the hosts it was reached through and the databases seen. For an FCI: the hosts it was reached through, its nodes and its instances. Blank for any other object.</td></tr>
 <tr><td><code>beforeAssignment</code>, <code>beforeSla</code>, <code>beforeSlaId</code>, <code>beforePendingSla</code></td><td>The state before the run.</td></tr>
 <tr><td><code>targetSla</code></td><td>The SLA being assigned.</td></tr>
 <tr><td><code>assignMutation</code>, <code>applyMode</code></td><td>The mutation and mode used.</td></tr>
@@ -643,7 +654,8 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <tr><td><code>--check-apply-csv-status APPLY_CSV</code></td><td>none</td><td>Read-only. Look up each object's current SLA and write the <code>_checked</code> CSV. Needs only the service account JSON.</td></tr>
 <tr><td><code>--assign-log</code></td><td>off</td><td>Write the details of every assignment call to a text file.</td></tr>
 <tr><td><code>--csv-output-prefix</code></td><td>./rubrik_</td><td>Folder and prefix for output files. The folder must exist.</td></tr>
-<tr><td><code>--skip-ag-check</code></td><td>off</td><td>SQL pass only. Do not look for Availability Groups: assign instances only, as before. Not used with <code>--inventory-csv</code>.</td></tr>
+<tr><td><code>--skip-ag-check</code></td><td>off</td><td>SQL pass only. Do not look for Availability Groups: assign instances only, as before. A node of an FCI is not checked for AGs. Not used with <code>--inventory-csv</code>.</td></tr>
+<tr><td><code>--skip-fci-check</code></td><td>off</td><td>SQL pass only. Do not read the FCI inventory: assign instances only, as before, so a node of an FCI is skipped again as having no SQL instances. Not used with <code>--inventory-csv</code>.</td></tr>
 <tr><td><code>--debug</code></td><td>off</td><td>SQL pass only. Writes the SQL hosts RSC returns to files, then continues. Add <code>--dry-run</code> to look without changing anything.</td></tr>
 <tr><td><code>--verify-ssl</code></td><td>off</td><td>Verify the TLS certificate.</td></tr>
 <tr><td><code>--dry-run</code></td><td>off</td><td>Show the plan, change no SLA, write no Apply CSV. Refreshes the host CSV <code>rbsState</code> column.</td></tr>
@@ -684,7 +696,7 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <tr><td><code>SkippedAmbiguous</code></td><td>More than one host has the name.</td></tr>
 <tr><td><code>SkippedNoTemplate</code></td><td>Fileset template missing or not unique on the host's cluster.</td></tr>
 <tr><td><code>NotInInventory</code></td><td>Host is not in the <code>--inventory-csv</code>.</td></tr>
-<tr><td><code>CoveredByAg</code></td><td>SQL host whose only Availability Group(s) are assigned through another host in this run. Not a failure.</td></tr>
+<tr><td><code>CoveredByAg</code></td><td>SQL host whose only Availability Group(s) or FCI are assigned through another host in this run. Not a failure.</td></tr>
 </tbody></table></div>
 <p><strong>checkResult</strong> (from <code>--check-apply-csv-status</code>): <code>Effective on target</code>, <code>Pending</code>, <code>Different SLA</code> (compared with <code>targetSla</code>), <code>Not found</code> (RSC no longer returns the object), <code>Lookup failed</code>. Rows with no object are left blank. <strong>Host status</strong> in the summary: Assigned, Partial, Failed, Unconfirmed, Skipped.</p>
 
@@ -717,7 +729,7 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <h4>Inputs</h4>
 <ul>
 <li>For runs 1 and 2: only the service account JSON.</li>
-<li>For run 3: <code>--csv-path</code>, a CSV from a listing run (or a previous deletion status CSV). It needs a <code>hostId</code> column and, for filesets, a <code>filesetId</code> column. Hosts and filesets are matched by id, never by name. Rows without a hostId are ignored. The file is not modified. Review it first and delete the rows you want to keep.</li>
+<li>For run 3: <code>--csv-path</code>, a CSV from a listing run (or a previous deletion status CSV). It needs a <code>hostId</code> column and, for filesets, a <code>filesetId</code> column. Hosts and filesets are matched by id, never by name. An id is unique in RSC, so a row names exactly one fileset and one host, and the cluster each is on comes from RSC, not from the cluster columns of the CSV (those are labels). Rows without a hostId are ignored. The file is not modified. Review it first and delete the rows you want to keep.</li>
 </ul>
 
 <h4>Outputs</h4>
@@ -733,11 +745,24 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <ol>
 <li>Read the CSV. Read the Windows and Linux inventory fresh from RSC (always both, so every host in the CSV is found). Print how many hosts and filesets are in the CSV, still in RSC, and already gone.</li>
 <li>Show the plan, write the status CSV. Ask for <code>y</code> or <code>yes</code> (<code>--dry-run</code> stops here, exit 0).</li>
-<li><strong>Delete the filesets</strong> in the CSV through RSC, <code>--batch-size</code> per call, one call at a time, waiting <code>--batch-delay-sec</code> between calls. By default snapshots are expired immediately. <code>--relic-snapshots</code> keeps them as relics in Unmanaged Objects.</li>
+<li><strong>Delete the filesets</strong> in the CSV through RSC, <code>--batch-size</code> per call, one call at a time, waiting <code>--batch-delay-sec</code> between calls. A call never holds objects of more than one cluster (RSC rejects it), so the filesets are grouped by cluster first and each cluster gets its own calls. By default snapshots are expired immediately. <code>--relic-snapshots</code> keeps them as relics in Unmanaged Objects.</li>
 <li>Read the inventory again (a snapshot, or a wait with <code>--wait-for-filesets-sec</code>, checking every 30 s) to see which filesets RSC has removed.</li>
 <li><strong>Delete the hosts</strong>, <code>--batch-size</code> per call, through RSC (default) or the CDM cluster (<code>--cdm-api</code>). A host is deleted only when it has no filesets left in RSC.</li>
 <li>Read the host list again (RSC, or the CDM host list) to confirm each host is gone. The reply of the delete call is not trusted. Write the status CSV and print a summary.</li>
+<li>With <code>--monitor-status</code> it goes on from here, see below. Without it the run ends here.</li>
 </ol>
+<p class="small">Hosts are grouped by cluster too. Without <code>--monitor-status</code> the inventory is read at only two points, once after the fileset step and once after the host step. Each is a snapshot right after the calls, so a delete RSC is still working on shows as Still present, and a host left out because its filesets had not gone is not retried in the run.</p>
+
+<h4 id="d-del-monitor">--monitor-status</h4>
+<p>Many deletes time out (RSC answers with its own gateway timeout after about 300 seconds) while RSC goes on deleting in the background, so right after the calls most filesets and hosts still look present. With <code>--monitor-status</code> the run follows what RSC removes instead of stopping at the two snapshots.</p>
+<ol>
+<li>Read the inventory (and the CDM host list with <code>--cdm-api</code>). Fill <code>finalFileset</code> and <code>finalHost</code>. A fileset or host that is gone moves from <code>Delete submitted</code> / <code>Delete not confirmed</code> to <code>Deleted</code>. Print how many filesets and hosts are still in RSC and how many went away since the last poll.</li>
+<li><strong>Delete the hosts that were waiting.</strong> A host left out only because its filesets were not gone yet is deleted as soon as a poll shows they are, in the usual batches grouped by cluster. A host with a fileset that is not in the CSV, or on another cluster than <code>--cluster-name</code>, is still never deleted.</li>
+<li><strong>Never resend.</strong> A delete that was already sent may still be running, so the monitor only watches it.</li>
+<li>If something is still present it prints "Next poll in 5 minutes" (<code>--monitor-interval-sec</code>) and reads again. It stops when nothing of the CSV is left, or when nothing more was removed for 3 polls in a row (<code>--monitor-retries</code>, 15 minutes at the 5 minute interval). Any removal starts the count again, and so does a poll right after the monitor sent host deletes.</li>
+<li>The status CSV is saved after every poll. If it stalls out, rerun the same command: what is already gone is reported as <code>Already gone</code>, and the rest is picked up again.</li>
+</ol>
+<p>There is no time limit. <strong>Press Ctrl+C at any time to stop.</strong> Exit code 0 when everything is gone and nothing was skipped, 1 if anything is still present or was skipped, 130 on Ctrl+C. It is ignored with <code>--dry-run</code> and needs <code>--csv-path</code>.</p>
 
 <h4>Options</h4>
 <div class="tablewrap"><table>
@@ -757,8 +782,12 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <tr><td><code>--do-only-delete-fileset</code></td><td>off</td><td>Delete the filesets only. No host deletion, no <code>--cluster-name</code> needed.</td></tr>
 <tr><td><code>--do-only-delete-host</code></td><td>off</td><td>Delete only the hosts that have no filesets left in RSC. Not combinable with the other <code>--do-only</code> flag.</td></tr>
 <tr><td><code>--wait-for-filesets-sec</code></td><td>0</td><td>After the fileset step, re-read the inventory every 30 s for up to this many seconds until the submitted filesets are gone. 0 means read once and skip hosts whose filesets are still listed.</td></tr>
+<tr class="grouprow"><td colspan="3">Monitor</td></tr>
+<tr><td><code>--monitor-status</code></td><td>off</td><td>After the delete steps, keep reading the inventory and following what RSC removes, deleting the hosts whose filesets have gone, until nothing more is removed. Never resends a delete. Ctrl+C stops it at any time. Needs <code>--csv-path</code>, ignored with <code>--dry-run</code>.</td></tr>
+<tr><td><code>--monitor-interval-sec</code></td><td>300</td><td>With <code>--monitor-status</code>: seconds between inventory polls.</td></tr>
+<tr><td><code>--monitor-retries</code></td><td>3</td><td>With <code>--monitor-status</code>: polls in a row with nothing more removed before it stops (about 15 minutes at the default interval). Any removal starts the count again.</td></tr>
 <tr class="grouprow"><td colspan="3">Batching, timeouts, output, safety</td></tr>
-<tr><td><code>--batch-size</code></td><td>10</td><td>Filesets (or hosts) per call.</td></tr>
+<tr><td><code>--batch-size</code></td><td>10</td><td>Filesets (or hosts) per call, never mixing clusters: a call holds the objects of one cluster only, so a cluster with fewer objects than this gets a smaller call.</td></tr>
 <tr><td><code>--batch-delay-sec</code></td><td>60</td><td>Seconds before each call after the first, within each step. 0 means none.</td></tr>
 <tr><td><code>--timeout-sec</code></td><td>900</td><td>Seconds to wait for each delete call (RSC for filesets, the cluster for CDM host deletes).</td></tr>
 <tr><td><code>--csv-output-prefix</code></td><td>./rubrik_</td><td>Folder and prefix for output CSVs. The folder must exist.</td></tr>
@@ -772,6 +801,7 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <li><strong>Dry run</strong> before the real run. The plan shows how many filesets and hosts will be deleted and how snapshots are handled (<code>EXPIRED IMMEDIATELY</code> or <code>KEPT as relics</code>).</li>
 <li><strong>Confirmation</strong>: prints "This DELETES N fileset(s) and N host(s). It cannot be undone." and needs <code>y</code> or <code>yes</code>. Anything else aborts, nothing deleted, exit 0.</li>
 <li><strong>Only what is in the CSV</strong> is ever deleted. A fileset or host already gone from RSC is reported <code>Already gone</code>.</li>
+<li><strong><code>--cluster-name</code> limits the hosts, not the filesets.</strong> Every fileset of the CSV that is still in RSC is deleted, on whatever cluster it is. With <code>--cluster-name</code>, a host on another cluster is skipped, so its filesets can be deleted while the host stays.</li>
 <li><strong>A host is skipped</strong> (reason in the status CSV) when: it still has a fileset that is not in the CSV; a fileset from the CSV is still in RSC (deletion not finished or failed); it is on a different cluster than <code>--cluster-name</code> (when given); or, with <code>--cdm-api</code>, it is not found or found more than once on the CDM cluster.</li>
 <li>Argument guards: <code>--do-only-*</code> and <code>--relic-snapshots</code> need <code>--csv-path</code>; <code>--cdm-api</code> needs <code>--cluster-name</code>; <code>--cdm-cluster-address</code> needs <code>--cdm-api</code>.</li>
 </ul>
@@ -779,6 +809,7 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <h4>Batching, timeouts and not confirmed</h4>
 <ul>
 <li>Calls run one at a time: wait for the reply, then <code>--batch-delay-sec</code> (60 s) before the next. Each call waits up to 900 s.</li>
+<li>A call never mixes clusters. RSC rejects one that does ("cannot apply this operation to objects from more than one cluster in a single request"), so a batch of 10 with 6 objects on one cluster and 4 on another goes out as two calls.</li>
 <li>A gateway timeout from RSC or the cluster (HTTP 502, 503, 504, or a GraphQL error with one of those codes, about 300 s) is <strong>not a failure</strong>. The deletes are marked <code>Delete not confirmed</code>. The fresh read afterward shows what really happened. Rerun the same command to retry what is left.</li>
 <li>Fileset deletion is asynchronous in RSC. Right after the call the filesets may still be listed, so their hosts are skipped. Wait and rerun with <code>--do-only-delete-host</code>, or use <code>--wait-for-filesets-sec</code>.</li>
 </ul>
@@ -804,7 +835,7 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <thead><tr><th>Code</th><th>Meaning</th></tr></thead>
 <tbody>
 <tr><td>0</td><td>Listing run done, dry run done, aborted at the prompt, or a deletion run with nothing left to attend to.</td></tr>
-<tr><td>1</td><td>Anything was skipped, failed, not confirmed, submitted but not yet gone, or still present. Also argument errors.</td></tr>
+<tr><td>1</td><td>Anything was skipped, failed, not confirmed, submitted but not yet gone, or still present. Also argument errors. With <code>--monitor-status</code>: anything still present or skipped when the monitor stops.</td></tr>
 <tr><td>130</td><td>Ctrl+C. Anything marked Interrupted (not confirmed) was not sent. A call already sent may still complete.</td></tr>
 </tbody></table></div>
 
@@ -812,10 +843,11 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <li>The CSV is not modified. The listing CSV is your edit list: delete the rows you want to keep.</li>
 <li>Hosts and filesets are matched by id, so a renamed host is still found.</li>
 <li>Hosts that still own filesets that are not in the CSV are skipped. Add those filesets to the CSV (or delete them another way) if you want the host gone.</li>
-<li>Deletion in RSC is asynchronous. If hosts were skipped because their filesets were still listed, rerun later with <code>--do-only-delete-host</code>, or use <code>--wait-for-filesets-sec</code> next time.</li>
+<li>Deletion in RSC is asynchronous. If hosts were skipped because their filesets were still listed, rerun later with <code>--do-only-delete-host</code>, or use <code>--wait-for-filesets-sec</code> or <code>--monitor-status</code> next time, which deletes those hosts as their filesets go.</li>
 <li>Default behavior expires the snapshots at once and leaves no relics. Use <code>--relic-snapshots</code> only if you want relics to clean up later with <code>get-delete-relics.py</code>.</li>
 <li>CDM host deletion: the reply of <code>POST /v1/host/bulk-delete</code> was not captured, so any 2xx answer counts as accepted and the re-read of the host list decides whether the host is gone.</li>
 <li><code>--cluster-name</code> is ignored by the listing runs, which cover every cluster.</li>
+<li>The status CSV is written before anything is sent and rewritten after every call and every monitor poll, so a Ctrl+C keeps the progress.</li>
 </ul></div>
 
 <!-- ======================================================= -->
