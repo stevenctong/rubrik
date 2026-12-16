@@ -176,6 +176,7 @@ footer { margin-top: 40px; color: var(--muted); font-size: 0.85rem; border-top: 
 <tbody>
 <tr><td>Register new hosts, refresh certificates, create a fileset from a template</td><td><code>add_host_fileset.py</code></td><td>Host CSV (or <code>--hosts</code>)</td><td>Status CSV</td></tr>
 <tr><td>Assign an SLA Domain to SQL instances or filesets on a list of hosts</td><td><code>set_sla_sql_fileset.py</code></td><td>Host CSV (or <code>--hosts</code>)</td><td>Apply CSV (one per workload)</td></tr>
+<tr><td>Only update the log backup properties of SQL objects that already have an SLA</td><td><code>set_sla_sql_fileset.py</code> with <code>--apply-sql-properties-only</code></td><td>Host CSV (or <code>--hosts</code>)</td><td>Properties CSV</td></tr>
 <tr><td>Delete old filesets and then the old hosts</td><td><code>delete_fileset_host.py</code></td><td>Inventory CSV from its own listing run</td><td>Status CSV</td></tr>
 <tr><td>Delete old snapshots of relic objects (Unmanaged Objects)</td><td><code>get-delete-relics.py</code></td><td>Relic snapshot CSV from its own listing run</td><td>Status CSV</td></tr>
 </tbody></table></div>
@@ -310,11 +311,14 @@ python3 add_host_fileset.py --rsc-service-account-json ./rsc-sa.json --cluster-n
   --fileset-name 'Windows File Share' \
   --sla-name Gold \
   --cluster-name cluster01</code></pre></div>
-<div class="warn"><strong class="l">Note.</strong>The host CSV (<code>--host-csv-path</code>) is updated in place by a real run (columns <code>executed_sql</code>, <code>executed_fileset</code>, <code>rbsState</code>; original kept once as <code>hosts.csv.bak</code>).</div>
+<div class="warn"><strong class="l">Note.</strong>The host CSV (<code>--host-csv-path</code>) is updated in place by a real run (columns <code>executed_sql</code>, <code>executed_fileset</code>, <code>rbsState</code>; original kept once as <code>hosts.csv.bak</code>). For SQL, a run also sends the log backup properties (<code>hasLogConfigFromSla</code> true) just before it assigns the SLA, see the details below.</div>
 <div class="cmd other"><div class="tag">SQL and filesets in one run, each with its own SLA </div>
 <pre><code>python3 set_sla_sql_fileset.py --rsc-service-account-json ./rsc-sa.json --assign both \
   --host-csv-path ./hosts.csv --fileset-name 'Windows File Share' \
   --sql-sla-name Gold --fileset-sla-name Gold --cluster-name cluster01</code></pre></div>
+<div class="cmd real"><div class="tag">SQL objects that already have their SLA: only update the log backup properties (assigns no SLA)</div>
+<pre><code>python3 set_sla_sql_fileset.py --rsc-service-account-json ./rsc-sa.json --apply-sql-properties-only \
+  --host-csv-path ./hosts.csv --cluster-name cluster01</code></pre></div>
 <div class="cmd other"><div class="tag">Check where a run got to later (read-only)</div>
 <pre><code>python3 set_sla_sql_fileset.py --rsc-service-account-json ./rsc-sa.json \
   --check-apply-csv-status ./rubrik_fileset_sla_apply-&lt;time&gt;.csv</code></pre></div>
@@ -573,9 +577,29 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <li>Run a first assignment on one test FCI and one test AG: the assignment of an SLA to an FCI or AG id follows the same call as an instance but has not been captured.</li>
 </ul>
 
+<h4 id="d-sla-props">SQL log backup properties</h4>
+<p>When the RSC UI assigns an SLA to SQL objects it first updates their log backup properties, and this script does the same. It is on by default for the SQL pass. It always sends <code>hasLogConfigFromSla: true</code>, which makes the log backup settings come from the SLA Domain. <code>copyOnly</code> and <code>hostLogRetention</code> are left out of the update unless you set them, so RSC keeps what it has.</p>
+<ul>
+<li><strong>Coupled to the assignment.</strong> In each call group the update goes first, then the assignment, for the same objects. An object is updated only when it is assigned in this run, so one already on the target SLA, or with an SLA pending, is not touched (use <code>--apply-sql-properties-only</code> for those). If an update fails, those objects are not assigned and get <code>PropertiesFailed</code>, and the rest of the run goes on. A rerun is safe, the update can be sent again. The assignment itself is unchanged (<code>--assign-mutation</code>, default <code>AssignSla</code>).</li>
+<li><strong>What is called</strong>, one bulk call per kind of object in each call group, never mixing clusters:
+<div class="tablewrap"><table>
+<thead><tr><th>Object</th><th>Mutation</th><th>Sent for</th></tr></thead>
+<tbody>
+<tr><td>SQL instance</td><td><code>bulkUpdateMssqlPropertiesOnHost</code></td><td>The instance's host. This is what the RSC UI sends, and it covers every instance on that host, including one skipped for the assignment.</td></tr>
+<tr><td>Availability Group</td><td><code>bulkUpdateMssqlAvailabilityGroup</code></td><td>The AG.</td></tr>
+<tr><td>FCI</td><td><code>bulkUpdateMssqlPropertiesOnWindowsCluster</code></td><td>The FCI's Windows cluster. Built from the RSC schema and <strong>not captured from the UI, so test it on one FCI first</strong>.</td></tr>
+</tbody></table></div></li>
+<li><strong>Values you can set.</strong> <code>--sql-copy-only true|false</code> and <code>--sql-host-log-retention SECONDS</code> (a positive number, <code>-1</code> deletes log files immediately, <code>-2</code> keeps them all) apply to every object. The optional host CSV columns <code>copyOnly</code> and <code>hostLogRetention</code> set them per host: a cell overrides the option, a blank cell sends nothing, and a value that cannot be read stops the run before anything changes. An AG or FCI that several listed hosts reach is one object, assigned once under the first host, so it takes that first host's values, and a warning lists the ones whose hosts differ.</li>
+<li><strong>Current values.</strong> The log backup configuration RSC shows is read before the update (shown in the plan and in <code>beforeLogConfig</code>) and again after it (<code>afterLogConfig</code>), by object id, 50 per query. An instance shows <code>hasLogConfigFromSla</code>, <code>hostLogRetention</code> and the log backup frequency and retention, an AG also shows <code>copyOnly</code>, and an FCI shows its instances. RSC shows <code>-2</code> and <code>-3</code> for the frequency and retention while the SLA supplies them. The read is best effort: if it fails the run goes on with a blank configuration. RSC may apply an update a little after it accepts it, so an object not yet showing <code>hasLogConfigFromSla</code> true afterwards is listed as a note, not a failure.</li>
+<li><code>--skip-sql-properties-update</code> turns the update off and assigns the SLA only, as before. The update calls are also written to the assign log with <code>--assign-log</code>.</li>
+</ul>
+
+<h4 id="d-sla-props-only">--apply-sql-properties-only</h4>
+<p>Updates the log backup properties of every listed SQL object (instance, Availability Group, FCI) and nothing else. No SLA is read, assigned or waited for, so it also covers objects that already have an SLA. It needs no <code>--assign</code> and no SLA option. The host list, the AG and FCI lookups, <code>--apply-mode</code>, <code>--batch-size</code>, <code>--inventory-csv</code>, the host CSV columns above, <code>--dry-run</code> and <code>--skip-confirm</code> work as in a normal run. The host CSV's executed columns are not changed (its <code>rbsState</code> column is refreshed). It writes <code>sql_properties_apply-&lt;timestamp&gt;.csv</code> with the same columns as the Apply CSV and status <code>PropertiesApplied</code> or <code>PropertiesFailed</code>, and exits 1 if an update failed or a host was skipped.</p>
+
 <h4>Inputs</h4>
 <ul>
-<li><strong>Host CSV</strong> (<code>--host-csv-path</code>): a column named <code>hostname</code>, <code>host</code>, <code>name</code> or <code>sqlhost</code>. Or <code>--hosts</code>. If both are given the CSV wins. <strong>Unlike the other scripts, this CSV is updated in place</strong>, see outputs.</li>
+<li><strong>Host CSV</strong> (<code>--host-csv-path</code>): a column named <code>hostname</code>, <code>host</code>, <code>name</code> or <code>sqlhost</code>. Or <code>--hosts</code>. If both are given the CSV wins. <strong>Unlike the other scripts, this CSV is updated in place</strong>, see outputs. For SQL it can also have the optional columns <code>copyOnly</code> and <code>hostLogRetention</code>, which are only read (see SQL log backup properties).</li>
 <li>Names are matched exactly (case-insensitive) on <code>--cluster-name</code>.</li>
 <li>For filesets, the template (<code>--fileset-name</code> or <code>--fileset-template-id</code>) must already exist. Hosts that do not have it get it applied with <code>bulkCreateFilesets</code> (one call per cluster, after confirmation). The template is never created or changed.</li>
 <li>Optional <strong>inventory CSV</strong> (<code>--inventory-csv</code>) written by the PowerShell script. Required columns: <code>inventoryVersion, workload, rowType, host, hostId, clusterId, objectId, templateId, templateName, collectedAt</code>. With <code>--assign both</code> give two files, one SQL and one fileset.</li>
@@ -586,9 +610,10 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <div class="tablewrap"><table>
 <thead><tr><th>File</th><th>When</th><th>Content</th></tr></thead>
 <tbody>
-<tr><td class="wrapcode"><code>&lt;prefix&gt;sql_sla_apply-&lt;timestamp&gt;.csv</code> and <code>&lt;prefix&gt;fileset_sla_apply-&lt;timestamp&gt;.csv</code></td><td>One per pass per real run (<code>both</code> writes two). Not written by a dry run.</td><td>Apply CSV. Written first with the starting SLA of every object (status Pending), then rewritten with outcomes.</td></tr>
+<tr><td class="wrapcode"><code>&lt;prefix&gt;sql_sla_apply-&lt;timestamp&gt;.csv</code> and <code>&lt;prefix&gt;fileset_sla_apply-&lt;timestamp&gt;.csv</code></td><td>One per pass per real run (<code>both</code> writes two). Not written by a dry run.</td><td>Apply CSV. Written first with the starting SLA of every object (status Pending), then rewritten with outcomes. The SQL one ends with the log backup columns.</td></tr>
 <tr><td class="wrapcode"><code>&lt;prefix&gt;&lt;workload&gt;_sla_apply-&lt;timestamp&gt;_checked.csv</code></td><td>Only with <code>--check-apply-csv-status</code>. Overwritten on each check.</td><td>The Apply CSV plus <code>currentPendingSLA</code>, <code>currentEffectiveSLA</code>, <code>checkResult</code>. The original is not changed.</td></tr>
-<tr><td class="wrapcode"><code>&lt;prefix&gt;&lt;workload&gt;_sla_assign_log-&lt;timestamp&gt;.txt</code></td><td>Only with <code>--assign-log</code>.</td><td>Details of every assignment call.</td></tr>
+<tr><td class="wrapcode"><code>&lt;prefix&gt;&lt;workload&gt;_sla_assign_log-&lt;timestamp&gt;.txt</code></td><td>Only with <code>--assign-log</code>.</td><td>Details of every assignment call and, for SQL, every log backup properties call.</td></tr>
+<tr><td class="wrapcode"><code>&lt;prefix&gt;sql_properties_apply-&lt;timestamp&gt;.csv</code> and <code>&lt;prefix&gt;sql_properties_log-&lt;timestamp&gt;.txt</code></td><td>Only with <code>--apply-sql-properties-only</code> (the log only with <code>--assign-log</code>).</td><td>The Apply CSV columns for each object: the configuration before, what was sent, the outcome and the configuration after. No SLA columns are filled.</td></tr>
 <tr><td class="wrapcode"><code>&lt;prefix&gt;sql_debug_*.csv</code> and <code>sql_debug_raw-*.json</code></td><td>Only with <code>--debug</code>.</td><td>All SQL hosts RSC returns, with and without the cluster filter, and how each listed host matched. Read-only.</td></tr>
 <tr><td class="wrapcode"><strong>Your host CSV, in place</strong></td><td>A real run. A dry run or cancelled run refreshes only <code>rbsState</code>.</td><td>Three columns are always added or updated: <code>executed_sql</code> and <code>executed_fileset</code> (last status and time, for example <code>Assigned 2026-11-17 14:05</code>) and <code>rbsState</code> (state only). A run changes only the executed column of its own workload. The original is kept once as <code>&lt;file&gt;.bak</code>.</td></tr>
 </tbody></table></div>
@@ -608,6 +633,8 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <tr><td><code>effectiveSec</code></td><td>Seconds until RSC showed the SLA (accurate to one poll interval).</td></tr>
 <tr><td><code>status</code></td><td>Object status, see below.</td></tr>
 <tr><td><code>error</code></td><td>Reason for a failure or a skip.</td></tr>
+<tr><td><code>beforeLogConfig</code>, <code>afterLogConfig</code></td><td>SQL only. The log backup configuration RSC showed before the update and read again after it, for example <code>hasLogConfigFromSla=false; hostLogRetention=600</code>. Blank for an object that was not updated.</td></tr>
+<tr><td><code>propertiesStatus</code>, <code>propertiesSec</code>, <code>propertiesSent</code>, <code>propertiesError</code></td><td>SQL only. <code>Applied</code> or <code>Failed</code> for the log backup properties update (blank when the object was not updated), how long its call took, what was sent (for example <code>hasLogConfigFromSla=true</code>) and the reason for a failure.</td></tr>
 </tbody></table></div>
 
 <h4>Step by step</h4>
@@ -615,10 +642,10 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <li>Check arguments, read the host list, log in, resolve <code>--cluster-name</code> to one cluster.</li>
 <li>Look up every SLA before anything runs (a wrong name stops the run here).</li>
 <li>For each workload pass (SQL first, then Fileset): find the objects on the listed hosts (live from RSC, or from the inventory CSV).</li>
-<li>Skip what cannot or should not change (see safety). Show the plan with counts and RBS states. A warning lists hosts known not to be CONNECTED. The SLA is still assigned to them, but they do not back up until they reconnect.</li>
+<li>Skip what cannot or should not change (see safety). Show the plan with counts and RBS states. A warning lists hosts known not to be CONNECTED. The SLA is still assigned to them, but they do not back up until they reconnect. For SQL the plan also shows each object's log backup configuration and what will be sent.</li>
 <li>Ask for <code>y</code> or <code>yes</code> (<code>--dry-run</code> stops before this).</li>
 <li>For filesets: apply the template to hosts that lack it (<code>bulkCreateFilesets</code>).</li>
-<li>Write the Apply CSV with the starting state, send the assignments (<code>--apply-mode Bulk</code>: up to <code>--batch-size</code> objects per call, all on the cluster; <code>Single</code>: one call per host). A failed call does not stop the rest.</li>
+<li>Write the Apply CSV with the starting state, send the assignments (<code>--apply-mode Bulk</code>: up to <code>--batch-size</code> objects per call, all on the cluster; <code>Single</code>: one call per host). A failed call does not stop the rest. For SQL, each call group first gets its log backup properties update, and only the objects whose update was accepted are assigned.</li>
 <li>Poll (unless <code>--skip-polling</code>): one query per 50 objects, every 30 s by default, up to 3600 s per pass. An object is done when nothing is pending and its effective SLA is the target.</li>
 <li>Rewrite the Apply CSV with outcomes, update the host CSV, print results and the exit code.</li>
 </ol>
@@ -630,7 +657,7 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <tr class="grouprow"><td colspan="3">Login, scope and hosts</td></tr>
 <tr><td><code>--rsc-service-account-json</code></td><td>required</td><td>Service account JSON.</td></tr>
 <tr><td><code>--cluster-name</code></td><td>required</td><td>The one cluster to work on. Every lookup and assignment is on it.</td></tr>
-<tr><td><code>--assign</code></td><td>required</td><td><code>sqlOnly</code>, <code>filesetOnly</code> or <code>both</code> (any case). Not needed with <code>--check-apply-csv-status</code>.</td></tr>
+<tr><td><code>--assign</code></td><td>required</td><td><code>sqlOnly</code>, <code>filesetOnly</code> or <code>both</code> (any case). Not needed with <code>--check-apply-csv-status</code> or <code>--apply-sql-properties-only</code>.</td></tr>
 <tr><td><code>--hosts HOST ...</code></td><td>none</td><td>Host names. Then no host CSV is updated.</td></tr>
 <tr><td><code>--host-csv-path</code></td><td>none</td><td>Host CSV, updated in place (see outputs).</td></tr>
 <tr><td><code>--fileset-name</code> / <code>--fileset-template-id</code></td><td>none</td><td>Existing template. Required with <code>filesetOnly</code> and <code>both</code>, refused with <code>sqlOnly</code>. Give one, not both.</td></tr>
@@ -652,10 +679,16 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <tr><td><code>--inventory-max-age-hours</code></td><td>24</td><td>Warn if the inventory file is older than this.</td></tr>
 <tr class="grouprow"><td colspan="3">Checking, output, safety</td></tr>
 <tr><td><code>--check-apply-csv-status APPLY_CSV</code></td><td>none</td><td>Read-only. Look up each object's current SLA and write the <code>_checked</code> CSV. Needs only the service account JSON.</td></tr>
-<tr><td><code>--assign-log</code></td><td>off</td><td>Write the details of every assignment call to a text file.</td></tr>
+<tr><td><code>--assign-log</code></td><td>off</td><td>Write the details of every assignment call, and for SQL every log backup properties call, to a text file.</td></tr>
 <tr><td><code>--csv-output-prefix</code></td><td>./rubrik_</td><td>Folder and prefix for output files. The folder must exist.</td></tr>
 <tr><td><code>--skip-ag-check</code></td><td>off</td><td>SQL pass only. Do not look for Availability Groups: assign instances only, as before. A node of an FCI is not checked for AGs. Not used with <code>--inventory-csv</code>.</td></tr>
 <tr><td><code>--skip-fci-check</code></td><td>off</td><td>SQL pass only. Do not read the FCI inventory: assign instances only, as before, so a node of an FCI is skipped again as having no SQL instances. Not used with <code>--inventory-csv</code>.</td></tr>
+<tr class="grouprow"><td colspan="3">SQL log backup properties</td></tr>
+<tr><td><code>--apply-sql-properties-only</code></td><td>off</td><td>Only update the log backup properties of every listed instance, Availability Group and FCI, whatever its SLA. No SLA is assigned. Needs no <code>--assign</code> and no SLA option.</td></tr>
+<tr><td><code>--skip-sql-properties-update</code></td><td>off</td><td>Do not send the log backup properties before the SLA is assigned (by default <code>hasLogConfigFromSla</code> true is sent first, for the objects being assigned).</td></tr>
+<tr><td><code>--sql-copy-only</code></td><td>not sent</td><td><code>true</code> or <code>false</code>: send <code>copyOnly</code> for every object. A <code>copyOnly</code> cell in the host CSV overrides it for that host.</td></tr>
+<tr><td><code>--sql-host-log-retention</code></td><td>not sent</td><td>Send <code>hostLogRetention</code> for every object, in seconds: a positive number, <code>-1</code> (delete log files immediately) or <code>-2</code> (keep all log files). A <code>hostLogRetention</code> cell in the host CSV overrides it for that host.</td></tr>
+<tr class="grouprow"><td colspan="3">Other</td></tr>
 <tr><td><code>--debug</code></td><td>off</td><td>SQL pass only. Writes the SQL hosts RSC returns to files, then continues. Add <code>--dry-run</code> to look without changing anything.</td></tr>
 <tr><td><code>--verify-ssl</code></td><td>off</td><td>Verify the TLS certificate.</td></tr>
 <tr><td><code>--dry-run</code></td><td>off</td><td>Show the plan, change no SLA, write no Apply CSV. Refreshes the host CSV <code>rbsState</code> column.</td></tr>
@@ -664,7 +697,8 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 
 <h4>Safety behaviors</h4>
 <ul>
-<li><strong>Dry run</strong>: plan only. No SLA changes, no Apply CSV, exit 0 (it does refresh <code>rbsState</code> in the host CSV).</li>
+<li><strong>Dry run</strong>: plan only. No SLA or log backup property changes, no Apply CSV, exit 0 (it does refresh <code>rbsState</code> in the host CSV). It does read the current log backup configuration.</li>
+<li><strong>Log backup properties</strong> are sent only for the objects that are assigned in the run, and an object whose update failed is not assigned. <code>copyOnly</code> and <code>hostLogRetention</code> are never sent unless you set them.</li>
 <li><strong>Confirmation</strong>: <code>y</code> or <code>yes</code> in any case. Anything else cancels with no changes.</li>
 <li><strong>Skipped, not fatal</strong> (the rest are applied, and the exit code is 1 if any host was skipped): host not found by exact name on the cluster; more than one host with the name; a SQL host with no SQL instances (for example a cluster node); a fileset host whose cluster does not have exactly one template of that name; a host not in the inventory CSV. Every skip and its reason appears in the plan, the Apply CSV <code>error</code> column and the host CSV cell (<code>Skipped: &lt;reason&gt; &lt;time&gt;</code>).</li>
 <li><strong>Skipped per object</strong>: an object with any pending SLA, and an object whose effective SLA is already the target. A rerun is therefore safe.</li>
@@ -697,6 +731,8 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <tr><td><code>SkippedNoTemplate</code></td><td>Fileset template missing or not unique on the host's cluster.</td></tr>
 <tr><td><code>NotInInventory</code></td><td>Host is not in the <code>--inventory-csv</code>.</td></tr>
 <tr><td><code>CoveredByAg</code></td><td>SQL host whose only Availability Group(s) or FCI are assigned through another host in this run. Not a failure.</td></tr>
+<tr><td><code>PropertiesFailed</code></td><td>The log backup properties update failed, so the SLA was not assigned (normal run), or the properties were not updated (<code>--apply-sql-properties-only</code>). See the <code>error</code> and <code>propertiesError</code> columns.</td></tr>
+<tr><td><code>PropertiesApplied</code></td><td>Log backup properties updated. Only with <code>--apply-sql-properties-only</code>. In a normal run the <code>propertiesStatus</code> column shows it.</td></tr>
 </tbody></table></div>
 <p><strong>checkResult</strong> (from <code>--check-apply-csv-status</code>): <code>Effective on target</code>, <code>Pending</code>, <code>Different SLA</code> (compared with <code>targetSla</code>), <code>Not found</code> (RSC no longer returns the object), <code>Lookup failed</code>. Rows with no object are left blank. <strong>Host status</strong> in the summary: Assigned, Partial, Failed, Unconfirmed, Skipped.</p>
 
@@ -705,7 +741,7 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <thead><tr><th>Code</th><th>Meaning</th></tr></thead>
 <tbody>
 <tr><td>0</td><td>Everything applied. Also a dry run (even if hosts would be skipped) and a cancelled run.</td></tr>
-<tr><td>1</td><td>A call failed, timed out, was not attempted, a template could not be applied, or any host was skipped. With <code>--assign both</code>, 1 if either pass had a problem. With <code>--check-apply-csv-status</code>, 1 only if a lookup failed.</td></tr>
+<tr><td>1</td><td>A call failed, timed out, was not attempted, a log backup properties update failed, a template could not be applied, or any host was skipped. With <code>--assign both</code>, 1 if either pass had a problem. With <code>--check-apply-csv-status</code>, 1 only if a lookup failed.</td></tr>
 <tr><td>130</td><td>Ctrl+C. Nothing is reverted.</td></tr>
 </tbody></table></div>
 
@@ -717,6 +753,8 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <li>Hosts not found? Run <code>--debug --dry-run</code>. A short name versus a full domain name is the usual cause.</li>
 <li>With <code>--skip-polling</code> rows say Submitted. Rerun later or use <code>--check-apply-csv-status</code>.</li>
 <li>The Apply CSV is written twice per pass and not in between.</li>
+<li>The log backup properties of an instance are updated through its host, as the RSC UI does, so every instance on that host is updated, including one skipped for the assignment.</li>
+<li>The FCI properties update has not been captured from the RSC UI. Run it on one FCI first and check <code>afterLogConfig</code>. Whether RSC leaves an omitted <code>copyOnly</code> or <code>hostLogRetention</code> unchanged is also worth checking once on one object.</li>
 </ul></div>
 
 <!-- ======================================================= -->
@@ -985,6 +1023,7 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <tr><td><code>set_sla_sql_fileset.py</code> warns that hosts are not CONNECTED</td><td>The host RBS state is not CONNECTED.</td><td>The SLA is still assigned, but the host will not back up until it reconnects. Fix the connection.</td></tr>
 <tr><td><code>SkippedNotFound</code> in the Apply CSV</td><td>No host with that exact name on <code>--cluster-name</code> (short name versus full domain name, or wrong cluster).</td><td>Fix the name. Run with <code>--debug --dry-run</code> to see what RSC returns for SQL hosts with and without the cluster filter.</td></tr>
 <tr><td><code>Timeout</code> or <code>Unconfirmed</code> in the Apply CSV</td><td>RSC accepted the call but did not show the SLA within <code>--timeout-sec</code>.</td><td>Run <code>--check-apply-csv-status</code> on the Apply CSV. Use a longer <code>--timeout-sec</code> next time.</td></tr>
+<tr><td><code>PropertiesFailed</code> in the Apply CSV</td><td>The log backup properties update for that call failed, so the SLA was not assigned.</td><td>See <code>propertiesError</code>, fix the cause and rerun. The update can safely be sent again. Use <code>--apply-sql-properties-only</code> to update objects that already have their SLA.</td></tr>
 <tr><td><code>SkippedPending</code></td><td>An SLA assignment was already in flight on the object.</td><td>Rerun once the pending SLA has finished.</td></tr>
 <tr><td>Host skipped in <code>delete_fileset_host.py</code>: "has N fileset(s) that are not in the CSV"</td><td>Only the filesets in the CSV are ever deleted, and a host with other filesets is kept.</td><td>Add those filesets to the CSV (from a fresh listing run) if you really want them gone, or leave the host.</td></tr>
 <tr><td>Host skipped: "fileset(s) from the CSV are still in RSC"</td><td>Fileset deletion is asynchronous and not finished (or it failed).</td><td>Wait, then rerun with <code>--do-only-delete-host</code>. Next time use <code>--wait-for-filesets-sec</code>.</td></tr>
