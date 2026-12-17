@@ -162,6 +162,10 @@ SQL log backup properties (SQL pass, on by default)
   forces either. If RSC cuts an AG's database list short in the listing, the AGs are found host by host instead, and an object the
   listings returned no configuration for is read by id. --inventory-csv reads no live inventory, so its objects are read by id.
 - The default batch is 20 objects per call (--batch-size), and 10 Availability Groups (--ag-batch-size), one kind of object per call.
+- At the end it reads the inventory once more (the same bulk listings when they were used, otherwise the updated objects by id) and sets
+  each updated object's final status. One that now shows the properties stays PropertiesApplied. One that does not (RSC may still be
+  applying it, or returned no configuration) becomes PropertiesUnconfirmed: it is not a failure, but the run exits 1, as for a timeout.
+  A rerun then sends only what is still missing. The configuration read at the end is the afterLogConfig column.
 - Output: <prefix>sql_properties_apply-<timestamp>.csv (the same columns as the Apply CSV, status PropertiesApplied, AlreadySet or
   PropertiesFailed) and, with --assign-log, <prefix>sql_properties_log-<timestamp>.txt. Exit code 1 if an update failed or a host was
   skipped.
@@ -222,8 +226,10 @@ Statuses in the Apply CSV
   NotInInventory      host is not in the --inventory-csv, skipped
   CoveredByAg         SQL host whose only Availability Group(s) or FCI are assigned through another host in this run (not a failure)
   PropertiesFailed    the log backup properties update failed, so the SLA was not assigned (error column has the reason)
-  PropertiesApplied   log backup properties updated (--apply-sql-properties-only; the propertiesStatus column shows it in a normal run)
+  PropertiesApplied   log backup properties updated and, with --apply-sql-properties-only, seen in the final inventory (in a normal run the
+                      propertiesStatus column shows it)
   AlreadySet          log backup properties already as wanted, not updated (--apply-sql-properties-only; not a failure)
+  PropertiesUnconfirmed  update accepted, but the final inventory does not show it yet (--apply-sql-properties-only; rerun later)
 
 Examples (add --dry-run to any of them to see the plan without changing any SLA)
 
@@ -329,7 +335,7 @@ import requests
 PAGE_SIZE = 100
 POLL_CHUNK = 50
 OK_STATUSES = ('Applied', 'AlreadyOnTarget', 'Submitted')
-BAD_STATUSES = ('CallFailed', 'Timeout', 'NotAttempted', 'TemplateFailed', 'PropertiesFailed')
+BAD_STATUSES = ('CallFailed', 'Timeout', 'NotAttempted', 'TemplateFailed', 'PropertiesFailed', 'PropertiesUnconfirmed')
 
 COLORS = {'red': '31', 'green': '32', 'yellow': '33', 'cyan': '36'}
 
@@ -2079,7 +2085,8 @@ def run_properties_only_pass(ctx):
     """--apply-sql-properties-only: find the SQL objects of the listed hosts (instances, Availability Groups, FCIs) as the SQL pass does, with
     the log backup configuration RSC shows for each, then update only the objects that need it (hasLogConfigFromSla true, plus copyOnly /
     hostLogRetention when set). An object that already has them is left alone (AlreadySet), --force-sql-properties-update updates every
-    object. No SLA is read, assigned or waited for, so objects that already have an SLA are covered. With --sql-lookup auto (the default)
+    object. After the updates the inventory is read once more and each updated object gets its final status (confirm_final_status). No SLA
+    is read, assigned or waited for, so objects that already have an SLA are covered. With --sql-lookup auto (the default)
     and BULK_LOOKUP_MIN_HOSTS or more hosts listed, the inventory and the configuration come from bulk listings of the whole cluster
     instead of a query per host. Returns 1 if an update failed or a host was skipped."""
     args = ctx.args
@@ -2215,7 +2222,7 @@ def run_properties_only_pass(ctx):
         for number, group in enumerate(groups, 1):
             for o in update_group_properties(ctx, group, results, number, len(groups), False):
                 results[ikey(o['instanceId'])]['status'] = 'PropertiesApplied'
-        read_back_properties(ctx, to_update, results)
+        confirm_final_status(ctx, to_update, results)
     except Exception as exc:
         update_error = exc
         say('Update stopped: %s' % exc, 'red')
@@ -2226,8 +2233,11 @@ def run_properties_only_pass(ctx):
     rows = sorted(results.values(), key=lambda r: (str(r['host']).casefold(), str(r['object']).casefold()))
     for _, host_rows in group_by(rows, lambda r: str(r['host']).casefold()):
         ok = [r for r in host_rows if r['status'] in ('PropertiesApplied', 'AlreadySet')]
+        unconfirmed = [r for r in host_rows if r['status'] == 'PropertiesUnconfirmed']
         if len(ok) == len(host_rows):
             text = 'PropertiesApplied' if any(r['status'] == 'PropertiesApplied' for r in host_rows) else 'AlreadySet'
+        elif len(ok) + len(unconfirmed) == len(host_rows):
+            text = 'Partial' if ok else 'Unconfirmed'
         else:
             text = 'Partial' if ok else 'PropertiesFailed'
         for r in host_rows:
@@ -2426,19 +2436,89 @@ def resolve_live_sql_bulk(ctx):
     return host_objs, [], skipped
 
 
-def properties_satisfied(ctx, obj):
-    """True when the object's current log backup configuration already is what the update would set: hasLogConfigFromSla true, and every
-    value that is set (copyOnly, hostLogRetention) equal to what RSC shows. A configuration RSC did not return, a value that cannot be read
-    (copyOnly of an instance is not shown) and an FCI whose instances differ are not satisfied, so those objects are updated."""
-    cfg = obj.get('logConfig')
+def properties_satisfied(ctx, obj, cfg=None, final=False):
+    """True when the object's log backup configuration (cfg, by default the one read before the update) already is what the update would
+    set: hasLogConfigFromSla true, and every value that is set (copyOnly, hostLogRetention) equal to what RSC shows. A configuration RSC did
+    not return, a value that cannot be read (copyOnly of an instance is not shown) and an FCI whose instances differ are not satisfied, so
+    those objects are updated. With final=True (confirming an update that was sent) a copyOnly that RSC does not show is taken as fine,
+    since it can never be shown for an instance."""
+    cfg = obj.get('logConfig') if cfg is None else cfg
     if not cfg or fmt_cfg(cfg.get('hasLogConfigFromSla')) != 'true':
         return False
     values = sql_property_values(ctx, obj)
     if values['hostLogRetention'] is not None and fmt_cfg(cfg.get('hostLogRetention')) != fmt_cfg(values['hostLogRetention']):
         return False
-    if values['copyOnly'] is not None and (cfg.get('copyOnly') is None or fmt_cfg(cfg.get('copyOnly')) != fmt_cfg(values['copyOnly'])):
-        return False
+    if values['copyOnly'] is not None:
+        if cfg.get('copyOnly') is None:
+            return final
+        if fmt_cfg(cfg.get('copyOnly')) != fmt_cfg(values['copyOnly']):
+            return False
     return True
+
+
+def refresh_bulk_configs(ctx):
+    """The log backup configuration of every instance, AG and FCI instance on the cluster read again from the same bulk listings as the first
+    read. Returns object id (lower case) -> configuration, or None when a listing failed."""
+    fresh = {}
+    old = ctx.bulk_configs
+    ctx.bulk_configs = fresh        # get_fci_inventory adds the configuration of the FCI instances to ctx.bulk_configs
+    try:
+        for node in fetch_sql_hosts_bulk(ctx):
+            for edge in (dig(node, 'instanceDescendantConnection', 'edges') or []):
+                n = (edge or {}).get('node') or {}
+                cfg = config_of_node(n)
+                if n.get('id') and cfg:
+                    fresh[ikey(n['id'])] = cfg
+        groups, _ = get_ags_bulk(ctx)
+        for entry in groups:
+            cfg = config_of_node(entry['node'])
+            if cfg:
+                fresh[ikey(entry['node']['id'])] = cfg
+        if not ctx.args.skip_fci_check:
+            get_fci_inventory(ctx)
+        return fresh
+    except Exception as exc:
+        say('  Could not read the final inventory in bulk (%s), reading the updated objects by id instead' % str(exc)[:160], 'yellow')
+        return None
+    finally:
+        ctx.bulk_configs = old
+
+
+def confirm_final_status(ctx, objects, results):
+    """The last step of --apply-sql-properties-only: read the inventory once more (the bulk listings when they were used for the first read,
+    otherwise the updated objects by id) and set the final status of every object whose update RSC accepted. One that now shows the
+    properties stays PropertiesApplied. One that does not, or that RSC returned no configuration for, becomes PropertiesUnconfirmed: it was
+    accepted and RSC may still apply it, so it is not a failure, but the run exits 1 like a timeout. A rerun sends only what is still
+    missing. The configuration read here is the afterLogConfig column."""
+    done = [o for o in objects if results[ikey(o['instanceId'])].get('propertiesStatus') == 'Applied']
+    if not done:
+        return
+    say('Reading the inventory once more to confirm the %d update(s)' % len(done))
+    fresh = refresh_bulk_configs(ctx) if ctx.bulk_configs is not None else None
+    if fresh is not None:
+        for o in done:
+            o['logConfigFinal'] = object_config(o, fresh)
+        missing = [o for o in done if o['logConfigFinal'] is None]
+        if missing:
+            load_log_configs(ctx, missing, 'logConfigFinal')
+    else:
+        load_log_configs(ctx, done, 'logConfigFinal')
+    not_yet = []
+    for o in done:
+        row = results[ikey(o['instanceId'])]
+        cfg = o.get('logConfigFinal')
+        row['afterLogConfig'] = config_text(cfg)
+        if cfg is not None and properties_satisfied(ctx, o, cfg, final=True):
+            continue
+        row['status'] = 'PropertiesUnconfirmed'
+        row['error'] = ('accepted by RSC, but the final inventory returned no configuration for it' if cfg is None else
+                        'accepted by RSC, but the final inventory does not show it yet. RSC may still apply it, rerun later: only what is still missing is sent')
+        not_yet.append(o)
+    say('  %d of %d updated object(s) show the properties in the final inventory' % (len(done) - len(not_yet), len(done)),
+        'yellow' if not_yet else 'green')
+    if not_yet:
+        say('  Not showing them yet: %s%s' % (', '.join('%s/%s' % (o['hostName'], o['instanceName']) for o in not_yet[:10]),
+                                              ' ... and %d more' % (len(not_yet) - 10) if len(not_yet) > 10 else ''), 'yellow')
 
 
 def plan_property_updates(ctx, objects):

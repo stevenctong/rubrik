@@ -601,6 +601,7 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <li><strong>Inventory in bulk.</strong> With <code>--sql-lookup auto</code> (the default) and 20 or more hosts listed, the inventory is read from a few listings of the whole cluster instead of one query per host: one listing of every SQL host with its instances, their log backup configuration and its database count; one listing of every Availability Group with its configuration and the replica hosts of its databases; and the FCI listing, which carries its instances' configuration. Your hosts are then matched locally (exact name, case insensitive, with the same skip reasons). The AG rule uses the AG listing: an AG's databases on a host, compared with the host's database count, decide whether the host gets the AG only or the AG and its instances, as in the SQL pass. A listed host costs no extra call and no read by id.</li>
 <li><strong>With fewer hosts</strong> one query per host is cheaper, and the configuration is read by id, 50 per query. <code>--sql-lookup bulk</code> or <code>per-host</code> forces either. If RSC cuts an AG's database list short in the listing, the AGs are found host by host instead, and an object the listings returned no configuration for is read by id. <code>--inventory-csv</code> reads no live inventory, so its objects are read by id.</li>
 <li><strong>Batch size.</strong> The default is 20 objects per call (<code>--batch-size</code>) and 10 Availability Groups per call (<code>--ag-batch-size</code>), one kind of object per call. RSC returned errors for calls of 50 hosts.</li>
+<li><strong>Final inventory.</strong> At the end the script reads the inventory once more (the same bulk listings when they were used, otherwise the updated objects by id) and sets the final status of each object whose update RSC accepted. One that now shows the properties stays <code>PropertiesApplied</code>. One that does not, or that RSC returned no configuration for, becomes <code>PropertiesUnconfirmed</code>. That is not a failure, RSC may still be applying it, but the run exits 1, as for a timeout. A rerun then sends only what is still missing. The configuration read at the end is the <code>afterLogConfig</code> column. <code>copyOnly</code> is only checked where RSC shows it (an AG), never held against an instance.</li>
 </ul>
 
 <h4>Inputs</h4>
@@ -639,7 +640,7 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <tr><td><code>effectiveSec</code></td><td>Seconds until RSC showed the SLA (accurate to one poll interval).</td></tr>
 <tr><td><code>status</code></td><td>Object status, see below.</td></tr>
 <tr><td><code>error</code></td><td>Reason for a failure or a skip.</td></tr>
-<tr><td><code>beforeLogConfig</code>, <code>afterLogConfig</code></td><td>SQL only. The log backup configuration RSC showed before the update and read again after it, for example <code>hasLogConfigFromSla=false; hostLogRetention=600</code>. Blank for an object that was not updated.</td></tr>
+<tr><td><code>beforeLogConfig</code>, <code>afterLogConfig</code></td><td>SQL only. The log backup configuration RSC showed before the update and read again after it (with <code>--apply-sql-properties-only</code> from the final inventory), for example <code>hasLogConfigFromSla=false; hostLogRetention=600</code>. Blank for an object that was not updated.</td></tr>
 <tr><td><code>propertiesStatus</code>, <code>propertiesSec</code>, <code>propertiesSent</code>, <code>propertiesError</code></td><td>SQL only. <code>Applied</code>, <code>Failed</code> or <code>AlreadySet</code> for the log backup properties update (blank when the object was not updated), how long its call took, what was sent (for example <code>hasLogConfigFromSla=true</code>) and the reason for a failure.</td></tr>
 </tbody></table></div>
 
@@ -741,7 +742,8 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <tr><td><code>NotInInventory</code></td><td>Host is not in the <code>--inventory-csv</code>.</td></tr>
 <tr><td><code>CoveredByAg</code></td><td>SQL host whose only Availability Group(s) or FCI are assigned through another host in this run. Not a failure.</td></tr>
 <tr><td><code>PropertiesFailed</code></td><td>The log backup properties update failed, so the SLA was not assigned (normal run), or the properties were not updated (<code>--apply-sql-properties-only</code>). See the <code>error</code> and <code>propertiesError</code> columns.</td></tr>
-<tr><td><code>PropertiesApplied</code></td><td>Log backup properties updated. Only with <code>--apply-sql-properties-only</code>. In a normal run the <code>propertiesStatus</code> column shows it.</td></tr>
+<tr><td><code>PropertiesApplied</code></td><td>Log backup properties updated and, with <code>--apply-sql-properties-only</code>, seen in the final inventory. In a normal run the <code>propertiesStatus</code> column shows it.</td></tr>
+<tr><td><code>PropertiesUnconfirmed</code></td><td>The update was accepted but the final inventory does not show it yet (or returned no configuration). Only with <code>--apply-sql-properties-only</code>. Not a failure: rerun later and only what is still missing is sent. The run exits 1.</td></tr>
 <tr><td><code>AlreadySet</code></td><td>The log backup properties already were what the update would set, so nothing was sent. Only with <code>--apply-sql-properties-only</code>. Not a failure.</td></tr>
 </tbody></table></div>
 <p><strong>checkResult</strong> (from <code>--check-apply-csv-status</code>): <code>Effective on target</code>, <code>Pending</code>, <code>Different SLA</code> (compared with <code>targetSla</code>), <code>Not found</code> (RSC no longer returns the object), <code>Lookup failed</code>. Rows with no object are left blank. <strong>Host status</strong> in the summary: Assigned, Partial, Failed, Unconfirmed, Skipped.</p>
@@ -751,7 +753,7 @@ python3 delete_fileset_host.py --rsc-service-account-json ./rsc-sa.json \
 <thead><tr><th>Code</th><th>Meaning</th></tr></thead>
 <tbody>
 <tr><td>0</td><td>Everything applied. Also a dry run (even if hosts would be skipped) and a cancelled run.</td></tr>
-<tr><td>1</td><td>A call failed, timed out, was not attempted, a log backup properties update failed, a template could not be applied, or any host was skipped. With <code>--assign both</code>, 1 if either pass had a problem. With <code>--check-apply-csv-status</code>, 1 only if a lookup failed.</td></tr>
+<tr><td>1</td><td>A call failed, timed out, was not attempted, a log backup properties update failed or is not yet shown in the final inventory, a template could not be applied, or any host was skipped. With <code>--assign both</code>, 1 if either pass had a problem. With <code>--check-apply-csv-status</code>, 1 only if a lookup failed.</td></tr>
 <tr><td>130</td><td>Ctrl+C. Nothing is reverted.</td></tr>
 </tbody></table></div>
 
