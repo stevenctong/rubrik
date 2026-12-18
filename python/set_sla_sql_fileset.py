@@ -8,7 +8,7 @@ writers (-getSqlInventory / -getFilesetInventory) are not part of this script, t
 PowerShell script, and this script can read the inventory CSVs they write (--inventory-csv).
 Works against RSC-P and RSC (see SQL hosts on RSC-P and RSC below).
 
---assign (required, except with --check-apply-csv-status and --apply-sql-properties-only) chooses the workload: sqlOnly, filesetOnly or both.
+--assign (required, except with --check-apply-csv-status, --apply-sql-properties-only and --get-sql-inventory) chooses the workload: sqlOnly, filesetOnly or both.
 With --assign both, ONE host list (--hosts or --host-csv-path) is used for SQL and for filesets, and
 the run is two independent passes, SQL first and then filesets. Each pass resolves its objects, shows
 its own plan, asks for its own confirmation, assigns, and writes its own Apply CSV. A failure in one pass does
@@ -18,7 +18,7 @@ a host that is only a SQL host, or only a fileset host, is skipped (with the rea
 Author: Steven Tong
 GitHub: stevenctong
 Date: 11/17/26
-Updated: 12/17/26 (SQL log backup properties: hasLogConfigFromSla is set before the SLA is assigned, --apply-sql-properties-only skips what is already set and reads the inventory in bulk, calls hold one kind of object, the log backup configuration is shown before and after)
+Updated: 12/17/26 (retries, summaries, --get-sql-inventory, the SQL lookup in bulk for both runs, options at a glance. SQL log backup properties: hasLogConfigFromSla is set before the SLA is assigned, --apply-sql-properties-only skips what is already set and reads the inventory in bulk, calls hold one kind of object, the log backup configuration is shown before and after)
 
 Requires Python 3.9+ and the 'requests' package.
 
@@ -57,9 +57,9 @@ How it works
   so if the run is interrupted (Ctrl+C) while polling, the file still shows the starting state (every object
   Pending) even for assignments RSC already accepted. Nothing is reverted by an interrupt. Use
   --check-apply-csv-status afterwards to see where each object is now.
-  --apply-mode Bulk (default) sends up to --batch-size objects per call (50, or 20 when the run sends the SQL log backup properties),
+  --apply-mode Bulk (default) sends up to --batch-size objects per call (default 50),
   all on --cluster-name and all of one kind (SQL instances,
-  Availability Groups or FCIs, so no call mixes kinds). Availability Groups are slow to update, so they go --ag-batch-size per call (default 10).
+  Availability Groups or FCIs, so no call mixes kinds). Availability Groups go --ag-batch-size per call (default 50, the same).
   --apply-mode Single sends one call per host. A failed call does not stop the remaining calls.
 - Unless --skip-polling is used, polls every object until RSC shows the SLA, for up to --timeout-sec.
 - Exits 1 if any call failed, timed out, was not attempted, or a template could not be applied.
@@ -122,8 +122,16 @@ SQL log backup properties (SQL pass, on by default)
   (a warning lists the objects whose hosts' values differ).
 - It is coupled to the assignment, call group by call group: the update goes first, then the assignment, for the same objects. An
   object is updated only when it is assigned in this run, so an object already on the target SLA or with an SLA pending (skipped for the
-  assignment) is not touched. If an update fails, the objects of that call are not assigned and get status PropertiesFailed. The rest of the
-  run goes on. A rerun is safe: the update can be sent again.
+  assignment) is not touched. It is also skipped when its log backup configuration already shows the properties (hasLogConfigFromSla true and
+  every value you set equal to what RSC shows): its propertiesStatus is AlreadySet, no call is made for it and the SLA is still assigned.
+  --force-sql-properties-update updates every object that is assigned. If an update fails, the objects of that call are not assigned and
+  get status PropertiesFailed. The rest of the run goes on. A rerun is safe: the update can be sent again. The update is cut per assign
+  group so the two stay together: of a group of 50 objects only the ones that need the update get it (say 30), then the SLA is assigned
+  to all 50 (less any whose update failed). The plan shows, by kind of object (SQL instances, Availability Groups, FCIs), how many were
+  found, are already on the SLA, have one pending, get the SLA, already have the properties and need the update, and how many API calls
+  each step takes. At the end, once the SLA polling is done, the inventory is read once more, as in --apply-sql-properties-only, and every
+  object whose update was accepted is checked: one that does not show the properties yet gets propertiesStatus Unconfirmed (its status
+  keeps the SLA outcome), is listed at the end, and makes the run exit 1. The configuration read is the afterLogConfig column.
 - What is called, one bulk call per call group (a call group holds one kind of object and one cluster, so there are no half-empty calls;
   with --apply-mode Single a host with an AG and instances is one group and its update is one call per kind):
     SQL instance        bulkUpdateMssqlPropertiesOnHost, for the instance's host. This is what the RSC UI does, and it covers every instance
@@ -145,14 +153,14 @@ SQL log backup properties (SQL pass, on by default)
   assigned or waited for, so it also covers objects that already have an SLA. It needs no --assign and no SLA option. The hosts, the
   AG and FCI lookups, --apply-mode, --batch-size, --inventory-csv, the host CSV columns above, --dry-run and --skip-confirm work as in a
   normal run. The host CSV's executed columns are not changed (its rbsState column is refreshed).
-- It updates only what needs it. Every object's current log backup configuration is known before anything is sent (see Inventory below),
+- It updates only what needs it, as the normal run does. Every object's current log backup configuration is known before anything is sent (see Inventory below),
   and an object that already shows hasLogConfigFromSla true, with every value you set (copyOnly, hostLogRetention) equal to what RSC
   shows, is left alone: status AlreadySet, no call, and its afterLogConfig is the current configuration. An object is updated when RSC
   returned no configuration for it, when you set copyOnly for an instance (an instance does not show copyOnly, so it cannot be
   compared), or when an FCI's instances differ. A host's instances are updated through one host call that writes to all of them, so a
   host is sent when any of its listed instances needs it. --force-sql-properties-update updates every object. If nothing needs an
   update the run makes no update calls and exits 0.
-- Inventory: with --sql-lookup auto (the default) and 20 or more hosts listed, the inventory is read in bulk. One listing returns every
+- Inventory (the SQL pass of a normal run reads it the same way): with --sql-lookup auto (the default) and 20 or more hosts listed, the inventory is read in bulk. One listing returns every
   SQL host on --cluster-name with its instances, their log backup configuration and its database count. One listing returns every
   Availability Group with its configuration and the replica hosts of its databases. The FCI listing carries the configuration of the
   FCI's instances. Your hosts are then matched locally (exact name, case insensitive, same skip reasons), and an AG's databases on a host,
@@ -161,7 +169,24 @@ SQL log backup properties (SQL pass, on by default)
   With fewer hosts, one query per host is cheaper, and the configuration is read by id, 50 per query. --sql-lookup bulk or per-host
   forces either. If RSC cuts an AG's database list short in the listing, the AGs are found host by host instead, and an object the
   listings returned no configuration for is read by id. --inventory-csv reads no live inventory, so its objects are read by id.
-- The default batch is 20 objects per call (--batch-size), and 10 Availability Groups (--ag-batch-size), one kind of object per call.
+- The default batch is 50 objects per call (--batch-size), and 50 Availability Groups (--ag-batch-size), one kind of object per call.
+  How RSC behaves for this update (seen in two runs of about 1,400 objects, from the assign logs):
+  - How long a call takes to return depends on the batch size: about 1 to 2 seconds per host, so 20 hosts take 20 to 40 seconds and 50
+    hosts 70 to 95 seconds.
+  - After a successful call, every further call fails after exactly 30 seconds with GraphQL error 500 "An unexpected internal error
+    occurred", for about 2 to 2.5 minutes. The next call that succeeded started 120 to 150 seconds after the previous success ended,
+    with 4 or 5 failed calls in between, whatever the batch size. A call that fails like that changes nothing.
+  - An Availability Group call is not rejected. It takes 90 to 160 seconds whether it holds 1 AG or 18.
+  So bigger batches get more done in each quiet period (default 50), and a call that fails with a server error (HTTP 5xx or GraphQL
+  code 5xx) is sent again after --properties-retry-wait-sec (default 30) seconds, up to --properties-retries times (default 7). A
+  rejected call takes its own 30 seconds, so a retry costs about 60 seconds and 7 retries cover about 7 minutes, more than the busy
+  period. A call that succeeds stops the retrying. Other errors are not retried. Every retry prints a timestamped line with the retry
+  number and how many are left. Each attempt is an entry in the assignment log (--assign-log) with its attempt number, when it returned
+  and how long it took. The CSV records, per object, how many retries its call needed (propertiesRetries) and when it finished
+  (propertiesAt).
+- After the inventory the Plan ends with a Summary: the hosts in the CSV (skipped, covered, with objects) and, for SQL instances,
+  Availability Groups and FCIs, how many were found, how many already have the properties, how many will be updated and how many API
+  calls that takes.
 - At the end it reads the inventory once more (the same bulk listings when they were used, otherwise the updated objects by id) and sets
   each updated object's final status. One that now shows the properties stays PropertiesApplied. One that does not (RSC may still be
   applying it, or returned no configuration) becomes PropertiesUnconfirmed: it is not a failure, but the run exits 1, as for a timeout.
@@ -169,6 +194,20 @@ SQL log backup properties (SQL pass, on by default)
 - Output: <prefix>sql_properties_apply-<timestamp>.csv (the same columns as the Apply CSV, status PropertiesApplied, AlreadySet or
   PropertiesFailed) and, with --assign-log, <prefix>sql_properties_log-<timestamp>.txt. Exit code 1 if an update failed or a host was
   skipped.
+
+--get-sql-inventory (read-only inventory of the SQL objects and their log backup settings)
+- Writes <prefix>sql_inventory-<timestamp>.csv with a row for every SQL instance, Availability Group and FCI, and a column for each setting:
+  hasLogConfigFromSla, hostLogRetention, logBackupFrequencyInSeconds, logBackupRetentionInHours and copyOnly (shown for an AG, blank for an
+  instance, which RSC does not report it for; an FCI shows its instances' values). Also the cluster, host, RBS state, kind of object, object
+  name and id, the AGs' member hosts and databases (agInfo), the SLA assignment, effective SLA and pending SLA, and needsPropertiesUpdate
+  (yes when hasLogConfigFromSla is not true, or a value you set with --sql-copy-only / --sql-host-log-retention differs).
+- It reads everything: no host list and no --assign. --cluster-name limits it to one cluster (without it, every cluster), --sla-name or
+  --sla-id to the objects whose effective SLA is that one (DO_NOT_PROTECT and NO_ASSIGNMENT work too). It uses the bulk listings of the
+  SQL lookup (all hosts, all AGs, the FCI listing), so it costs a few calls whatever the size. Every instance is listed, even one whose
+  databases are all in an Availability Group (which the SLA run would assign at the AG), since this is an inventory and not a plan.
+- It changes nothing and asks nothing. The last lines print the summary (objects found, how many take their log backup settings from the
+  SLA, how many do not, how many mix both (an FCI whose instances differ), how many returned no configuration, how many need the update)
+  and the full path of the file.
 
 Checking an Apply CSV later (--check-apply-csv-status, read-only)
 - Reads the objects in an Apply CSV, looks up each one's current SLA in RSC by ID, and writes the same file name
@@ -206,9 +245,11 @@ Debug (--debug, SQL pass, read-only)
 Apply CSV columns: the PowerShell script's columns, plus rbsState after hostStatus and agInfo after objectId. agInfo is blank unless the
 object is an Availability Group (the listed hosts it was reached through and the databases seen) or an FCI (the listed hosts it was reached
 through, its node hosts and its instances). Their object column reads 'AG: <name>' or 'FCI: <name>'.
-The SQL Apply CSV also ends with six log backup columns: beforeLogConfig (the configuration RSC showed before), propertiesStatus
-(Applied, Failed or AlreadySet, blank for an object that was not updated), propertiesSec, propertiesSent (what was sent), propertiesError and
-afterLogConfig (read again after the update).
+The SQL Apply CSV also ends with eight log backup columns: beforeLogConfig (the configuration RSC showed before), propertiesStatus
+(Applied, Failed, AlreadySet or Unconfirmed, blank for an object that was not updated), propertiesSec (how long the last attempt of its call took),
+propertiesRetries (how many times the call was sent again after a server error), propertiesAt (when the call finished or last failed, local
+time), propertiesSent (what was sent), propertiesError (the reason for a failure, with "after N retries") and afterLogConfig (read again
+after the update).
 
 Statuses in the Apply CSV
   Applied          SLA assigned and RSC shows it
@@ -229,7 +270,51 @@ Statuses in the Apply CSV
   PropertiesApplied   log backup properties updated and, with --apply-sql-properties-only, seen in the final inventory (in a normal run the
                       propertiesStatus column shows it)
   AlreadySet          log backup properties already as wanted, not updated (--apply-sql-properties-only; not a failure)
-  PropertiesUnconfirmed  update accepted, but the final inventory does not show it yet (--apply-sql-properties-only; rerun later)
+  PropertiesUnconfirmed  update accepted, but the final inventory does not show it yet (rerun later). With --apply-sql-properties-only it is the
+                      status, in a normal run the status keeps the SLA outcome and propertiesStatus reads Unconfirmed
+
+Options at a glance (--help has the full text of each, defaults in brackets)
+
+  Pick one mode
+    --assign sqlOnly|filesetOnly|both   Assign an SLA. SQL and filesets are separate passes on the same host list.
+    --apply-sql-properties-only         Only update the SQL log backup properties, whatever the SLA. No SLA is assigned.
+    --get-sql-inventory                 Read-only: every SQL instance, AG and FCI with its SLA and each log backup setting, in a CSV.
+    --check-apply-csv-status FILE       Read-only: where each object of an earlier Apply CSV is now.
+  Login and scope
+    --rsc-service-account-json FILE     The RSC service account JSON (required).
+    --cluster-name NAME                 The one cluster to work on (required, except with --get-sql-inventory: every cluster).
+    --verify-ssl                        Verify the TLS certificate [off].
+    --csv-output-prefix PREFIX          Folder and prefix of every output file [./rubrik_].
+  Hosts
+    --hosts H1 H2 ...                   Host names on the command line.
+    --host-csv-path FILE                Host CSV (hostname, host, name or sqlhost), updated in place. May have copyOnly / hostLogRetention.
+    --inventory-csv FILE ...            Inventory CSV from the PowerShell script, instead of reading RSC.
+    --inventory-max-age-hours N         Warn if that file is older [24].
+  SLA
+    --sla-name / --sla-id               The SLA for every workload (DO_NOT_PROTECT and NO_ASSIGNMENT work too).
+    --sql-sla-name / --sql-sla-id       The SLA for the SQL pass only.   --fileset-sla-name / --fileset-sla-id   For the fileset pass only.
+    --assign-mutation NAME              AssignSla or AssignSlasForSnappableHierarchies [AssignSla].
+    --skip-polling (--no-wait)          Submit and exit without waiting for the SLA to show.
+    --poll-interval-sec N [30]          --timeout-sec N [3600]
+  Filesets
+    --fileset-name NAME / --fileset-template-id ID   The existing template.    --host-root WINDOWS_HOST_ROOT|LINUX_HOST_ROOT [windows]
+    --recheck-fileset-ids               Look each host up again after applying the template.
+  Batching
+    --apply-mode Bulk|Single            Many objects per call, or one call per host [Bulk].
+    --batch-size N [50]                 --ag-batch-size N [50]
+  SQL log backup properties
+    --skip-sql-properties-update        Assign the SLA only, as before.
+    --sql-copy-only true|false          Send copyOnly for every object [not sent].
+    --sql-host-log-retention SECONDS    Send hostLogRetention: a number, -1 (delete log files at once) or -2 (keep all) [not sent].
+    --force-sql-properties-update       Update objects that already show the config.
+    --properties-retries N [7]          Retries of a call that fails with a server error.   --properties-retry-wait-sec N [30]
+  SQL inventory
+    --sql-lookup auto|bulk|per-host     How the inventory is read [auto: bulk at 20 or more hosts].
+    --skip-ag-check / --skip-fci-check  Do not look for Availability Groups / FCIs.
+    --debug                             Write the SQL hosts RSC returns to files, and the bulk-versus-per-host AG comparison.
+  Run control
+    --dry-run                           Show the plan, change nothing.   --skip-confirm   Skip the y/yes prompt.
+    --assign-log                        Write the details of every call, and every retry attempt, to a text file.
 
 Examples (add --dry-run to any of them to see the plan without changing any SLA)
 
@@ -268,6 +353,10 @@ Examples (add --dry-run to any of them to see the plan without changing any SLA)
   python3 set_sla_sql_fileset.py --rsc-service-account-json ./rsc-sa.json --assign sqlOnly \\
     --hosts sql01 --sla-name Gold --cluster-name cluster01 --verify-ssl
 
+  # Read-only inventory of every SQL object and its log backup settings, written to rubrik_sql_inventory-<time>.csv. Add --cluster-name and/or
+  # --sla-name to narrow it
+  python3 set_sla_sql_fileset.py --rsc-service-account-json ./rsc-sa.json --get-sql-inventory --cluster-name cluster01
+
   # Check an Apply CSV later: current SLA of every object, written to rubrik_sql_sla_apply-<time>_checked.csv
   python3 set_sla_sql_fileset.py --rsc-service-account-json ./rsc-sa.json --check-apply-csv-status ./rubrik_sql_sla_apply-<time>.csv
 
@@ -302,6 +391,7 @@ Output (<workload> is sql or fileset), same names as the PowerShell script:
 - <prefix><workload>_sla_apply-<timestamp>_checked.csv (only with --check-apply-csv-status, overwritten each check)
 - <prefix><workload>_sla_assign_log-<timestamp>.txt (only with --assign-log)
 - <prefix>sql_properties_apply-<timestamp>.csv and <prefix>sql_properties_log-<timestamp>.txt (only with --apply-sql-properties-only)
+- <prefix>sql_inventory-<timestamp>.csv (only with --get-sql-inventory)
 - Host CSV (--host-csv-path): updated in place. It always gets three columns: executed_sql and executed_fileset,
   each holding the host's last status and time for that workload, for example: Assigned 2026-11-17 14:05, and
   rbsState, the host's RBS connection state (state only, no time). A run changes only the executed column for its
@@ -343,7 +433,7 @@ APPLY_COLUMNS = [
     'workload', 'host', 'cluster', 'hostStatus', 'rbsState', 'object', 'objectId', 'agInfo', 'beforeAssignment',
     'beforeSla', 'beforeSlaId', 'beforePendingSla', 'targetSla', 'assignMutation', 'applyMode',
     'callGroup', 'callSec', 'effectiveSec', 'status', 'error',
-    'beforeLogConfig', 'propertiesStatus', 'propertiesSec', 'propertiesSent', 'propertiesError', 'afterLogConfig'
+    'beforeLogConfig', 'propertiesStatus', 'propertiesSec', 'propertiesRetries', 'propertiesAt', 'propertiesSent', 'propertiesError', 'afterLogConfig'
 ]
 # Hosts that are skipped (and recorded) instead of stopping the run: status -> label used on the console
 SKIP_HOST_LABELS = {
@@ -720,8 +810,8 @@ LOG_CONFIG_AG_FIELDS = LOG_CONFIG_FIELDS + ' copyOnly'
 
 # --apply-sql-properties-only reads the inventory in bulk when many hosts are listed (see use_bulk_lookup): every SQL host on the cluster in
 # one listing, then every Availability Group in one listing, and the hosts of the CSV are matched locally. The queries are cut down to what
-# that path uses: the objects, the log backup configuration, and for the AG rule the database count of each host and the replica hosts of each
-# AG database. __HOST_TYPE__ and __HOST_STATUS__ are replaced as in Q_SQL_HOST_INSTANCES.
+# that path uses: the objects with their SLA state (a normal run decides from it), the log backup configuration, and for the AG rule the
+# database count of each host and the replica hosts of each AG database. __HOST_TYPE__ and __HOST_STATUS__ are replaced as in Q_SQL_HOST_INSTANCES.
 Q_SQL_HOSTS_BULK = '''query MssqlHostsBulkQuery($first: Int!, $after: String, $filter: [Filter!], $instanceFilter: [Filter!], $databaseFilter: [Filter!], $typeFilter: [HierarchyObjectTypeEnum!]) {
     mssqlTopLevelDescendants(after: $after, first: $first, filter: $filter, sortBy: NAME, sortOrder: ASC, typeFilter: $typeFilter) {
       edges {
@@ -741,6 +831,11 @@ Q_SQL_HOSTS_BULK = '''query MssqlHostsBulkQuery($first: Int!, $after: String, $f
                   name
                   slaAssignment
                   effectiveSlaDomain {
+                    id
+                    name
+                  }
+                  pendingSla {
+                    id
                     name
                   }
                   ... on MssqlInstance {
@@ -780,6 +875,11 @@ Q_SQL_AGS_BULK = '''query MssqlAvailabilityGroupsBulkQuery($first: Int, $after: 
             }
             slaAssignment
             effectiveSlaDomain {
+              id
+              name
+            }
+            pendingSla {
+              id
               name
             }
             copyOnly
@@ -828,10 +928,21 @@ assert Q_FCI_INVENTORY_PROPS != Q_FCI_INVENTORY
 
 # With this many hosts listed, --apply-sql-properties-only reads the inventory in bulk (one listing) instead of one query per host
 BULK_LOOKUP_MIN_HOSTS = 20
-# Objects per call when --batch-size is not given: 20 for a SQL pass that updates the log backup properties (the update is slower than the
-# SLA assignment, and 50 hosts per call returned errors from RSC), 50 otherwise
+# How RSC behaves for the SQL log backup properties update (seen in two runs of about 1,400 objects on one cluster, from the assign logs):
+# - How long a call takes to return depends on the batch size: about 1 to 2 seconds per host, so 20 hosts took 20 to 40 seconds and 50 hosts
+#   70 to 95 seconds.
+# - After a successful call, every further call fails after exactly 30 seconds with GraphQL error 500 "An unexpected internal error
+#   occurred". That went on for about 2 to 2.5 minutes: the next call that succeeded started 120 to 150 seconds after the previous success
+#   ended, with 4 or 5 failed calls in between, whatever the batch size. A call that fails like that changes nothing.
+# - An Availability Group call is not rejected. It takes 90 to 160 seconds whether it holds 1 AG or 18.
+# So a bigger batch gets more done in each quiet period (the default is 50), and a call that fails with a server error is sent again (see
+# DEFAULT_PROPERTIES_RETRIES). Objects per call when --batch-size is not given, for the SLA assignment and the log backup properties alike.
 DEFAULT_BATCH_SIZE = 50
-DEFAULT_PROPERTIES_BATCH_SIZE = 20
+# A properties call that fails with a server error (HTTP 5xx, or GraphQL code 5xx) is sent again after DEFAULT_PROPERTIES_RETRY_WAIT seconds,
+# up to DEFAULT_PROPERTIES_RETRIES times. A rejected call takes its own 30 seconds, so a retry costs about 60 seconds and 7 retries cover about
+# 7 minutes, well over the 2 to 2.5 minutes RSC stays busy after a success. A call that succeeds stops the retrying. Other errors are not retried.
+DEFAULT_PROPERTIES_RETRIES = 7
+DEFAULT_PROPERTIES_RETRY_WAIT = 30
 
 ### HELPERS ###
 
@@ -863,6 +974,7 @@ class Ctx(object):
         self.assign_call_number = 0
         self.assign_log_cluster = ''
         self.assign_log_target = ''
+        self.assign_log_attempt = ''    # 'attempt 2 of 8' while a properties call is being retried (shown in the assign log)
         self.ag_notes = []      # per SQL host: what the Availability Group check found (set by resolve_live_sql)
         self.fci_notes = []     # per listed host that is an FCI node: what the FCI check found (set by resolve_live_sql)
         self.host_properties = {}   # host name (lower case) -> copyOnly / hostLogRetention from the host CSV (set by read_host_properties)
@@ -1322,8 +1434,7 @@ def get_fci_inventory(ctx):
         'filter': [
             {'field': 'IS_RELIC', 'texts': ['false']},
             {'field': 'IS_REPLICATED', 'texts': ['false']},
-            {'field': 'CLUSTER_ID', 'texts': [ctx.cluster_id]},
-        ],
+        ] + ([{'field': 'CLUSTER_ID', 'texts': [ctx.cluster_id]}] if ctx.cluster_id else []),
         'instanceDescendantFilter': [{'field': 'IS_ARCHIVED', 'texts': ['false']}],
     }
     out = []
@@ -1381,7 +1492,7 @@ def add_failover_clusters(ctx, host_objs, skipped):
     for f in fcis:
         for h in f['hosts']:
             by_host.setdefault(ikey(h), []).append(f)
-    say('  %d FCI(s) on cluster %s (%d node host(s))' % (len(fcis), ctx.args.cluster_name, len(by_host)))
+    say('  %d FCI(s) on %s (%d node host(s))' % (len(fcis), ('cluster %s' % ctx.args.cluster_name) if ctx.cluster_id else 'all clusters', len(by_host)))
     objs = {ikey(h['name']): h for h in host_objs}
     seen = {}
     # the hosts of the run: the ones resolved, and the ones skipped because they have no instances (an FCI node) or were not found
@@ -1512,7 +1623,8 @@ def get_sla_decision(state, spec):
 
 
 def write_assign_log(ctx, mutation, query, variables, response=None, error_text='', seconds=None, count=None):
-    """Append one entry to the assignment log (--assign-log). Never raises."""
+    """Append one entry to the assignment log (--assign-log). The time on the first line is when the call returned (or failed) and Seconds
+    is how long it took, so the call started that long before. A retried properties call has one entry per attempt. Never raises."""
     if not ctx.args.assign_log:
         return
     try:
@@ -1521,6 +1633,8 @@ def write_assign_log(ctx, mutation, query, variables, response=None, error_text=
         lines = ['=' * 100]
         lines.append('Call %d  %s' % (ctx.assign_call_number, datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
         lines.append('Mutation:  %s' % mutation)
+        if ctx.assign_log_attempt:
+            lines.append('Attempt:   %s' % ctx.assign_log_attempt)
         lines.append('Workload:  %s' % ctx.workload)
         lines.append('Target:    %s' % ctx.assign_log_target)
         lines.append('Cluster:   %s' % ctx.assign_log_cluster)
@@ -1670,8 +1784,8 @@ def invoke_apply_sla(ctx, objects, spec, results):
             'host': o['hostName'], 'object': o['instanceName'], 'objectId': o['instanceId'], 'agInfo': ag_info_text(o),
             'beforeAssignment': o['assignment'], 'beforeSla': o['currentSla'], 'targetSla': spec['label'],
             'callGroup': None, 'callSec': None, 'effectiveSec': None, 'status': 'NotAttempted', 'error': '',
-            'beforeLogConfig': config_text(o.get('logConfig')), 'propertiesStatus': '', 'propertiesSec': None, 'propertiesSent': '',
-            'propertiesError': '', 'afterLogConfig': '',
+            'beforeLogConfig': config_text(o.get('logConfig')), 'propertiesStatus': '', 'propertiesSec': None, 'propertiesRetries': None,
+            'propertiesAt': '', 'propertiesSent': '', 'propertiesError': '', 'afterLogConfig': '',
         }
 
     todo = []
@@ -1699,10 +1813,23 @@ def invoke_apply_sla(ctx, objects, spec, results):
     t_start = time.monotonic()
     submitted_ids = []
     props_on = ctx.workload == 'SQL' and not args.skip_sql_properties_update
+    props_needed = set()
+    if props_on:
+        # The properties are updated only for the objects whose log backup configuration does not already show them (the others are
+        # AlreadySet and are still assigned). --force-sql-properties-update updates every object.
+        to_send, props_already = plan_property_updates(ctx, todo)
+        props_needed = {ikey(o['instanceId']) for o in to_send}
+        for o in props_already:
+            row = results[ikey(o['instanceId'])]
+            row['propertiesStatus'] = 'AlreadySet'
+            row['afterLogConfig'] = config_text(o.get('logConfig'))
     for number, group in enumerate(groups, 1):
         if props_on:
-            # The log backup properties go first, for the same objects. An object whose update failed is not assigned.
-            group = update_group_properties(ctx, group, results, number, len(groups), True)
+            # The log backup properties go first, for the objects of this call that need them. An object whose update failed is not assigned.
+            to_send_group = [o for o in group if ikey(o['instanceId']) in props_needed]
+            accepted = update_group_properties(ctx, to_send_group, results, number, len(groups), True) if to_send_group else []
+            accepted_ids = set(ikey(o['instanceId']) for o in accepted)
+            group = [o for o in group if ikey(o['instanceId']) not in props_needed or ikey(o['instanceId']) in accepted_ids]
             if not group:
                 continue
         ids = [o['instanceId'] for o in group]
@@ -1756,6 +1883,15 @@ SQL_PROPERTY_UPDATES = {
     'ag': ('bulkUpdateMssqlAvailabilityGroup', Q_UPDATE_SQL_AG_PROPERTIES, 'availabilityGroupsUpdateProperties', 'availabilityGroupId', 'Availability Group(s)'),
     'fci': ('bulkUpdateMssqlPropertiesOnWindowsCluster', Q_UPDATE_SQL_FCI_PROPERTIES, 'windowsClustersUpdateProperties', 'windowsClusterId', 'FCI(s)'),
 }
+
+
+def ts():
+    """[HH:MM:SS] in front of the console lines of the properties calls."""
+    return '[%s]' % datetime.now().strftime('%H:%M:%S')
+
+
+def now_text():
+    return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
 
 def fmt_cfg(value):
@@ -1998,14 +2134,24 @@ def print_log_config_table(ctx, objects, actions=None):
         say('  A blank configuration means RSC returned none for that object. An instance does not show copyOnly.', 'yellow')
 
 
-def mark_property_failure(row, number, message, assign_follows):
-    """The properties update failed for an object: it is not assigned (when an assignment would have followed) and the reason is recorded."""
+def mark_property_failure(row, number, message, assign_follows, retries=0):
+    """The properties update failed for an object: it is not assigned (when an assignment would have followed) and the reason is recorded,
+    with how many times the call was sent again and when it last failed."""
     row['callGroup'] = number
+    row['propertiesRetries'] = retries
+    row['propertiesAt'] = now_text()
     row['propertiesStatus'] = 'Failed'
     row['propertiesError'] = message
     row['status'] = 'PropertiesFailed'
     row['error'] = ('log backup properties were not updated, so the SLA was not assigned: %s' if assign_follows
                     else 'log backup properties were not updated: %s') % message
+
+
+def is_server_error(exc):
+    """True for a server-side failure worth sending again: an HTTP 5xx reply, or a GraphQL error whose code is 5xx (RSC answers HTTP 200 with
+    "code":500 inside). A validation or permission error is not."""
+    text = str(exc)
+    return bool(re.search(r'HTTP 5\d\d', text) or re.search(r'"code":\s*5\d\d', text))
 
 
 def update_group_properties(ctx, group, results, number, total, assign_follows):
@@ -2037,24 +2183,49 @@ def update_group_properties(ctx, group, results, number, total, assign_follows):
             entries.append({id_key: target, 'updateProperties': {'mssqlSlaRelatedProperties': sql_properties_payload(ctx, o)}})
         variables = {'input': {list_name: entries}}
         ctx.assign_log_cluster = ','.join(unique_ordered(o['clusterId'] for o in sendable))
-        try:
-            result = invoke_rsc(ctx, query, variables)
-            if result['data'].get(mutation) is None:
-                raise RuntimeError('%s did not return a result' % mutation)
-        except Exception as exc:
-            write_assign_log(ctx, mutation, query, variables, error_text=str(exc), count=len(entries))
-            say('  Properties call %d/%d FAILED for %d %s: %s' % (number, total, len(sendable), label, exc), 'red')
+        # A server error is probably RSC still busy with the previous update (see DEFAULT_PROPERTIES_RETRIES): wait and send the same call
+        # again. Every attempt is written to the assignment log. A failed call changed nothing, so sending it again is safe.
+        max_retries = ctx.args.properties_retries
+        wait = ctx.args.properties_retry_wait_sec
+        retries = 0
+        failure = None
+        while True:
+            ctx.assign_log_attempt = 'attempt %d of %d' % (retries + 1, max_retries + 1)
+            started = time.monotonic()
+            try:
+                result = invoke_rsc(ctx, query, variables)
+                if result['data'].get(mutation) is None:
+                    raise RuntimeError('%s did not return a result' % mutation)
+                break
+            except Exception as exc:
+                write_assign_log(ctx, mutation, query, variables, seconds=time.monotonic() - started, error_text=str(exc), count=len(entries))
+                if retries < max_retries and is_server_error(exc):
+                    retries += 1
+                    say('  %s Properties call %d/%d: server error for %d %s (RSC is probably still busy after the previous update). Retry %d of %d in %ds, %d left after it' % (
+                        ts(), number, total, len(sendable), label, retries, max_retries, wait, max_retries - retries), 'yellow')
+                    time.sleep(wait)
+                    continue
+                failure = exc
+                break
+        if failure is not None:
+            ctx.assign_log_attempt = ''
+            text = str(failure) + (' (after %d retries)' % retries if retries else '')
+            say('  %s Properties call %d/%d FAILED for %d %s: %s' % (ts(), number, total, len(sendable), label, text), 'red')
             for o in sendable:
-                mark_property_failure(results[ikey(o['instanceId'])], number, str(exc), assign_follows)
+                mark_property_failure(results[ikey(o['instanceId'])], number, text, assign_follows, retries)
             continue
         write_assign_log(ctx, mutation, query, variables, response=result['data'], seconds=result['seconds'], count=len(entries))
+        ctx.assign_log_attempt = ''
         seconds = round(result['seconds'], 2)
-        say('  Properties call %d/%d: log backup properties updated for %d %s in %ss' % (number, total, len(sendable), label, fmt_cell(seconds)))
+        say('  %s Properties call %d/%d: log backup properties updated for %d %s in %ss%s' % (
+            ts(), number, total, len(sendable), label, fmt_cell(seconds), (' (after %d retries)' % retries) if retries else ''))
         for o in sendable:
             row = results[ikey(o['instanceId'])]
             row['callGroup'] = number
             row['propertiesStatus'] = 'Applied'
             row['propertiesSec'] = seconds
+            row['propertiesRetries'] = retries
+            row['propertiesAt'] = now_text()
             row['propertiesSent'] = config_text(sql_properties_payload(ctx, o))
             ok_ids.add(ikey(o['instanceId']))
     return [o for o in group if ikey(o['instanceId']) in ok_ids]
@@ -2066,7 +2237,7 @@ def read_back_properties(ctx, objects, results):
     done = [o for o in objects if results[ikey(o['instanceId'])].get('propertiesStatus') == 'Applied']
     if not done:
         return
-    say('Reading the log backup configuration of %d updated object(s) again' % len(done))
+    say('%s Reading the log backup configuration of %d updated object(s) again' % (ts(), len(done)))
     load_log_configs(ctx, done, 'logConfigAfter')
     not_yet = []
     for o in done:
@@ -2102,12 +2273,8 @@ def run_properties_only_pass(ctx):
         except Exception as exc:
             say('DEBUG inventory failed: %s' % exc, 'yellow')
 
-    if ctx.inventory_path:
-        host_objs, _, skipped_hosts = resolve_from_inventory(ctx)
-    elif use_bulk_lookup(ctx):
-        host_objs, _, skipped_hosts = resolve_live_sql_bulk(ctx)
-    else:
-        host_objs, _, skipped_hosts = resolve_live_sql(ctx)
+    ctx.bulk_configs = None
+    host_objs, _, skipped_hosts = resolve_sql_hosts(ctx)
     covered_hosts = [h for h in host_objs if h.get('coveredByAg') and not h['instances']]
     apply_objects = [group[0] for _, group in group_by([o for h in host_objs for o in h['instances']], lambda o: ikey(o['instanceId']))]
 
@@ -2136,18 +2303,7 @@ def run_properties_only_pass(ctx):
         sample = ', '.join('%s/%s' % (o['hostName'], o['instanceName']) for o in no_cluster[:3])
         raise Stop('%d object(s) have no cluster ID, so they cannot be batched safely: %s' % (len(no_cluster), sample))
 
-    # The log backup configuration: from the bulk listings when they were used (an object they did not return one for is read by id),
-    # otherwise one read by id for every object
-    if ctx.bulk_configs is not None:
-        for o in apply_objects:
-            o['logConfig'] = object_config(o, ctx.bulk_configs)
-        missing = [o for o in apply_objects if o['logConfig'] is None]
-        if missing:
-            say('The listings had no log backup configuration for %d object(s), reading them by id' % len(missing))
-            load_log_configs(ctx, missing, 'logConfig')
-    else:
-        say('Reading the log backup configuration of %d object(s) from RSC' % len(apply_objects))
-        load_log_configs(ctx, apply_objects, 'logConfig')
+    attach_log_configs(ctx, apply_objects)
     to_update, already_set = plan_property_updates(ctx, apply_objects)
     groups = get_call_groups(to_update, args.apply_mode, effective_batch_size(ctx), args.ag_batch_size)
     actions = {ikey(o['instanceId']): 'Update' for o in to_update}
@@ -2164,12 +2320,8 @@ def run_properties_only_pass(ctx):
             effective_batch_size(ctx), args.ag_batch_size))
     else:
         say('  Apply mode:               Single (one call per host)')
-    say('  Hosts submitted:          %d' % (len(ctx.host_names) or len(host_objs) + len(skipped_hosts)))
-    say('  Skipped hosts:            %d' % len(skipped_hosts), 'yellow' if skipped_hosts else None)
-    say('  Objects found:            %d' % len(apply_objects))
-    say('  Already set, skipped:     %d%s' % (len(already_set), ' (--force-sql-properties-update sends them anyway)' if already_set else ''))
-    say('  Objects to update:        %d' % len(to_update))
-    say('  API calls to update:      %d' % count_property_calls(groups))
+    say('')
+    print_properties_summary(ctx, host_objs, skipped_hosts, covered_hosts, apply_objects, to_update, already_set, groups)
     if skipped_hosts:
         say('  Skipped, nothing will be updated:', 'yellow')
         print_skipped_hosts(skipped_hosts)
@@ -2211,7 +2363,8 @@ def run_properties_only_pass(ctx):
             'beforePendingSla': dig(o, 'state', 'pendingSla', 'name'), 'targetSla': '', 'assignMutation': '', 'applyMode': args.apply_mode,
             'callGroup': None, 'callSec': None, 'effectiveSec': None, 'status': 'AlreadySet' if already else 'Pending', 'error': '',
             'hostStatus': 'Pending', 'beforeLogConfig': config_text(o.get('logConfig')), 'propertiesSent': '',
-            'propertiesStatus': 'AlreadySet' if already else '', 'propertiesSec': None, 'propertiesError': '',
+            'propertiesStatus': 'AlreadySet' if already else '', 'propertiesSec': None, 'propertiesRetries': None, 'propertiesAt': '',
+            'propertiesError': '',
             'afterLogConfig': config_text(o.get('logConfig')) if already else '',
         }
     write_apply_csv(ctx, list(results.values()) + skip_rows(), APPLY_COLUMNS)
@@ -2273,13 +2426,36 @@ def run_properties_only_pass(ctx):
 
 
 def effective_batch_size(ctx):
-    """--batch-size when it is given. Otherwise 20 for a SQL pass that sends the log backup properties (the update is slower than the SLA
-    assignment, and RSC returned errors for 50 hosts in a call), and 50 for everything else."""
+    """--batch-size when it is given, otherwise DEFAULT_BATCH_SIZE (50), for the SLA assignment and the log backup properties alike."""
     args = ctx.args
-    if args.batch_size is not None:
-        return args.batch_size
-    sends_properties = args.apply_sql_properties_only or (ctx.workload == 'SQL' and not args.skip_sql_properties_update)
-    return DEFAULT_PROPERTIES_BATCH_SIZE if sends_properties else DEFAULT_BATCH_SIZE
+    return args.batch_size if args.batch_size is not None else DEFAULT_BATCH_SIZE
+
+
+def resolve_sql_hosts(ctx):
+    """The SQL objects of the listed hosts, for the SQL pass of a normal run and for --apply-sql-properties-only alike: from the inventory
+    CSV, or live from RSC either in bulk (use_bulk_lookup) or one query per host. Returns (host_objs, pending_hosts, skipped_hosts)."""
+    if ctx.inventory_path:
+        return resolve_from_inventory(ctx)
+    if use_bulk_lookup(ctx):
+        return resolve_live_sql_bulk(ctx)
+    return resolve_live_sql(ctx)
+
+
+def attach_log_configs(ctx, objects):
+    """Set obj['logConfig'] (the log backup configuration RSC shows now) on each object: from the bulk listings when they were used (an
+    object they did not return one for is read by id), otherwise one read by id for every object."""
+    if not objects:
+        return
+    if ctx.bulk_configs is not None:
+        for o in objects:
+            o['logConfig'] = object_config(o, ctx.bulk_configs)
+        missing = [o for o in objects if o['logConfig'] is None]
+        if missing:
+            say('The listings had no log backup configuration for %d object(s), reading them by id' % len(missing))
+            load_log_configs(ctx, missing, 'logConfig')
+    else:
+        say('Reading the log backup configuration of %d object(s) from RSC' % len(objects))
+        load_log_configs(ctx, objects, 'logConfig')
 
 
 def use_bulk_lookup(ctx):
@@ -2306,8 +2482,7 @@ def fetch_sql_hosts_bulk(ctx):
     host_filter = [
         {'field': 'IS_RELIC', 'texts': ['false']},
         {'field': 'IS_REPLICATED', 'texts': ['false']},
-        {'field': 'CLUSTER_ID', 'texts': [ctx.cluster_id]},
-    ]
+    ] + ([{'field': 'CLUSTER_ID', 'texts': [ctx.cluster_id]}] if ctx.cluster_id else [])        # no cluster: every cluster (--get-sql-inventory)
     types = [t for t in SQL_HOST_TYPES if t[0] == ctx.sql_host_type] or SQL_HOST_TYPES
     for type_filter, fragment_type, product in types:
         query = Q_SQL_HOSTS_BULK.replace('__HOST_TYPE__', fragment_type).replace('__HOST_STATUS__', SQL_HOST_STATUS_FIELDS[fragment_type])
@@ -2335,13 +2510,12 @@ def get_ags_bulk(ctx):
     variables = {'first': 50, 'filters': [
         {'field': 'IS_RELIC', 'texts': ['false']},
         {'field': 'IS_RBA_ROLE_SECONDARY', 'texts': ['false']},
-        {'field': 'CLUSTER_UUID', 'texts': [ctx.cluster_id]},
-    ]}
+    ] + ([{'field': 'CLUSTER_UUID', 'texts': [ctx.cluster_id]}] if ctx.cluster_id else [])}
     groups = []
     truncated = False
     for node in paginate(ctx, Q_SQL_AGS_BULK, variables, 'mssqlAvailabilityGroupVirtualGroups'):
         for g in (node or {}).get('groups') or []:
-            if not g or not g.get('id') or not ieq(dig(g, 'cluster', 'id'), ctx.cluster_id):
+            if not g or not g.get('id') or (ctx.cluster_id and not ieq(dig(g, 'cluster', 'id'), ctx.cluster_id)):
                 continue
             child = g.get('logicalChildConnection') or {}
             raw = child.get('nodes') or []
@@ -2375,12 +2549,74 @@ def add_availability_groups_bulk(ctx, host_objs):
                 ag = host_ags.setdefault(fid, {}).setdefault(ikey(g['id']), {'id': g['id'], 'name': g.get('name') or g['id'], 'databases': []})
                 ag['databases'].append(db['name'])
 
+    verified = []
+
     def provider(host):
         if host.get('dbCount') is None or not host.get('id'):
             return None
-        return host['dbCount'], host_ags.get(ikey(host['id']), {}), []
+        ags = host_ags.get(ikey(host['id']), {})
+        # a host cannot have fewer databases than its AG databases: when the count does not exceed them the two listings do not agree for
+        # this host (the AG databases may be counted twice), so it is looked up on its own with the per-host listing
+        if ags and host['dbCount'] - sum(len(a['databases']) for a in ags.values()) <= 0:
+            verified.append(host['name'])
+            return None
+        return host['dbCount'], ags, []
 
-    return add_availability_groups(ctx, host_objs, provider=provider, ag_nodes=nodes)
+    notes = add_availability_groups(ctx, host_objs, provider=provider, ag_nodes=nodes)
+    if verified:
+        say('  %d host(s) were checked one by one because their database count did not exceed their AG databases: %s%s' % (
+            len(verified), ', '.join(verified[:5]), ' ...' if len(verified) > 5 else ''), 'yellow')
+    return notes
+
+
+def debug_compare_ag_detection(ctx, host_objs):
+    """--debug with the bulk lookup: for every host the AG check looked at, run the per-host detection too (the database listing of the host) and
+    write both side by side to <prefix>sql_debug_bulk_vs_perhost-<timestamp>.csv, with a match column, so a difference between the two
+    lookups on this cluster can be seen. Read-only. Never stops the run."""
+    path = '%ssql_debug_bulk_vs_perhost-%s.csv' % (ctx.args.csv_output_prefix, ctx.date_string)
+    ids = {ikey(h['name']): h.get('id') for h in host_objs}
+    rows = []
+    for note in ctx.ag_notes:
+        host_id = ids.get(ikey(note['host']))
+        row = {'host': note['host'], 'bulkRule': note['rule'], 'bulkAgs': note['agNames'], 'bulkAgDatabases': note['agDatabases'],
+               'bulkOtherDatabases': note['otherDatabases'], 'perHostRule': '', 'perHostAgs': '', 'perHostAgDatabases': '',
+               'perHostOtherDatabases': '', 'match': ''}
+        try:
+            total, ags, _ = get_host_database_ags(ctx, host_id)
+            ag_db = sum(len(a['databases']) for a in ags.values())
+            other = total - ag_db
+            rule = 'instance' if not ags else ('both' if other > 0 else 'ag')
+            row.update({'perHostRule': rule, 'perHostAgs': ', '.join(unique_ordered(a['name'] for a in ags.values())), 'perHostAgDatabases': ag_db,
+                        'perHostOtherDatabases': other, 'match': 'yes' if rule == note['rule'] and set(a['name'] for a in ags.values()) ==
+                        set(x.strip() for x in (note['agNames'] or '').split(',') if x.strip()) else 'NO'})
+        except Exception as exc:
+            row['match'] = 'error: %s' % str(exc)[:80]
+        rows.append(row)
+    try:
+        write_csv(path, rows, ['host', 'bulkRule', 'bulkAgs', 'bulkAgDatabases', 'bulkOtherDatabases', 'perHostRule', 'perHostAgs',
+                               'perHostAgDatabases', 'perHostOtherDatabases', 'match'])
+    except Exception as exc:
+        say('DEBUG: could not write %s: %s' % (path, exc), 'yellow')
+        return
+    differ = sum(1 for r in rows if r['match'] != 'yes')
+    say('DEBUG: bulk and per-host AG detection compared for %d host(s), %d differ. File: %s' % (len(rows), differ, path), 'yellow' if differ else 'green')
+
+
+def bulk_host_object(ctx, node):
+    """A host (the dict resolve_live_sql returns) from one node of the bulk host listing, with its instances as objects, or None when the host has
+    no instances. The log backup configuration of its instances is kept in ctx.bulk_configs."""
+    instance_nodes = [e.get('node') for e in (dig(node, 'instanceDescendantConnection', 'edges') or []) if e and e.get('node')]
+    if not instance_nodes:
+        return None
+    cluster = node.get('cluster') or {}
+    rbs = rbs_state_of(node)
+    instances = [object_from_node(node['name'], node['id'], cluster.get('id'), cluster.get('name'), n, rbs) for n in instance_nodes]
+    for n in instance_nodes:
+        cfg = config_of_node(n)
+        if n.get('id') and cfg:
+            ctx.bulk_configs[ikey(n['id'])] = cfg
+    return {'name': node['name'], 'id': node['id'], 'rbsState': rbs, 'instances': instances,
+            'dbCount': dig(node, 'databaseDescendantConnection', 'count')}
 
 
 def resolve_live_sql_bulk(ctx):
@@ -2408,20 +2644,12 @@ def resolve_live_sql_bulk(ctx):
             skipped.append({'host': host_name, 'status': 'SkippedAmbiguous', 'reason': 'more than one SQL host has this exact name'})
             continue
         node = found[0]
-        instance_nodes = [e.get('node') for e in (dig(node, 'instanceDescendantConnection', 'edges') or []) if e and e.get('node')]
-        if not instance_nodes:
+        host = bulk_host_object(ctx, node)
+        if host is None:
             skipped.append({'host': host_name, 'status': 'SkippedNoInstances', 'rbsState': rbs_state_of(node),
                             'reason': 'SQL host has no SQL instances'})
             continue
-        cluster = node.get('cluster') or {}
-        rbs = rbs_state_of(node)
-        instances = [object_from_node(node['name'], node['id'], cluster.get('id'), cluster.get('name'), n, rbs) for n in instance_nodes]
-        for n in instance_nodes:
-            cfg = config_of_node(n)
-            if n.get('id') and cfg:
-                ctx.bulk_configs[ikey(n['id'])] = cfg
-        host_objs.append({'name': node['name'], 'id': node['id'], 'rbsState': rbs, 'instances': instances,
-                          'dbCount': dig(node, 'databaseDescendantConnection', 'count')})
+        host_objs.append(host)
     if not args.skip_fci_check:
         say('Reading the SQL Failover Cluster Instance (FCI) inventory')
         started = time.monotonic()
@@ -2433,6 +2661,8 @@ def resolve_live_sql_bulk(ctx):
         started = time.monotonic()
         ctx.ag_notes = add_availability_groups_bulk(ctx, host_objs)
         say('Availability Group check done in %ds' % round(time.monotonic() - started))
+        if args.debug:
+            debug_compare_ag_detection(ctx, host_objs)
     return host_objs, [], skipped
 
 
@@ -2484,16 +2714,18 @@ def refresh_bulk_configs(ctx):
         ctx.bulk_configs = old
 
 
-def confirm_final_status(ctx, objects, results):
-    """The last step of --apply-sql-properties-only: read the inventory once more (the bulk listings when they were used for the first read,
-    otherwise the updated objects by id) and set the final status of every object whose update RSC accepted. One that now shows the
-    properties stays PropertiesApplied. One that does not, or that RSC returned no configuration for, becomes PropertiesUnconfirmed: it was
-    accepted and RSC may still apply it, so it is not a failure, but the run exits 1 like a timeout. A rerun sends only what is still
-    missing. The configuration read here is the afterLogConfig column."""
+def confirm_final_status(ctx, objects, results, set_status=True):
+    """The last step of a SQL run (--apply-sql-properties-only and the SQL pass of a normal run alike): read the inventory once more (the
+    bulk listings when they were used for the first read, otherwise the updated objects by id) and check every object whose update RSC
+    accepted. One that now shows the properties is confirmed. One that does not, or that RSC returned no configuration for, gets
+    propertiesStatus Unconfirmed: it was accepted and RSC may still apply it, so it is not a failure, but the run exits 1, like a timeout.
+    A rerun sends only what is still missing. The configuration read here is the afterLogConfig column. With set_status (the properties-only
+    run, which has no SLA) the object's status also becomes PropertiesUnconfirmed. In a normal run the status keeps the SLA outcome.
+    Returns the objects that are not showing the properties yet."""
     done = [o for o in objects if results[ikey(o['instanceId'])].get('propertiesStatus') == 'Applied']
     if not done:
-        return
-    say('Reading the inventory once more to confirm the %d update(s)' % len(done))
+        return []
+    say('%s Reading the inventory once more to confirm the %d update(s)' % (ts(), len(done)))
     fresh = refresh_bulk_configs(ctx) if ctx.bulk_configs is not None else None
     if fresh is not None:
         for o in done:
@@ -2510,15 +2742,76 @@ def confirm_final_status(ctx, objects, results):
         row['afterLogConfig'] = config_text(cfg)
         if cfg is not None and properties_satisfied(ctx, o, cfg, final=True):
             continue
-        row['status'] = 'PropertiesUnconfirmed'
-        row['error'] = ('accepted by RSC, but the final inventory returned no configuration for it' if cfg is None else
-                        'accepted by RSC, but the final inventory does not show it yet. RSC may still apply it, rerun later: only what is still missing is sent')
+        text = ('accepted by RSC, but the final inventory returned no configuration for it' if cfg is None else
+                'accepted by RSC, but the final inventory does not show it yet. RSC may still apply it, rerun later: only what is still missing is sent')
+        row['propertiesStatus'] = 'Unconfirmed'
+        row['propertiesError'] = text
+        if set_status:
+            row['status'] = 'PropertiesUnconfirmed'
+            row['error'] = text
         not_yet.append(o)
     say('  %d of %d updated object(s) show the properties in the final inventory' % (len(done) - len(not_yet), len(done)),
         'yellow' if not_yet else 'green')
     if not_yet:
         say('  Not showing them yet: %s%s' % (', '.join('%s/%s' % (o['hostName'], o['instanceName']) for o in not_yet[:10]),
                                               ' ... and %d more' % (len(not_yet) - 10) if len(not_yet) > 10 else ''), 'yellow')
+    return not_yet
+
+
+def print_properties_summary(ctx, host_objs, skipped_hosts, covered_hosts, apply_objects, to_update, already_set, groups):
+    """The numbers of the run, printed once the inventory is done: the hosts of the CSV, and for each kind of object how many were found,
+    how many already have the properties and how many will be updated, with the API calls that takes."""
+    say('Summary', 'cyan')
+    say('  Hosts in the CSV:         %d' % (len(ctx.host_names) or len(host_objs) + len(skipped_hosts)))
+    say('    Skipped:                %d%s' % (len(skipped_hosts), ' (not found, no instances: listed below)' if skipped_hosts else ''),
+        'yellow' if skipped_hosts else None)
+    if covered_hosts:
+        say('    Covered by an AG or FCI reached through another listed host: %d' % len(covered_hosts))
+    say('    With objects:           %d' % (len(host_objs) - len(covered_hosts)))
+    calls = {}
+    for group in groups:
+        for kind in unique_ordered(sql_object_kind(o) for o in group):
+            calls[kind] = calls.get(kind, 0) + 1
+    names = {'instance': 'SQL instances', 'ag': 'Availability Groups', 'fci': 'FCIs'}
+    rows = []
+    for kind in KIND_ORDER:
+        rows.append({'objects': names[kind], 'found': sum(1 for o in apply_objects if sql_object_kind(o) == kind),
+                     'alreadySet': sum(1 for o in already_set if sql_object_kind(o) == kind),
+                     'toUpdate': sum(1 for o in to_update if sql_object_kind(o) == kind), 'apiCalls': calls.get(kind, 0)})
+    rows.append({'objects': 'Total', 'found': len(apply_objects), 'alreadySet': len(already_set), 'toUpdate': len(to_update), 'apiCalls': sum(calls.values())})
+    print_table(rows, ['objects', 'found', 'alreadySet', 'toUpdate', 'apiCalls'])
+    if ctx.args.force_sql_properties_update:
+        say('  --force-sql-properties-update: every object is updated, so none is skipped as already set.')
+
+
+def print_sql_assign_summary(ctx, apply_objects, decision_by_id, props_needed, props_already, assign_groups, update_groups, props_on):
+    """The SQL pass of a normal run, by kind of object (instances, Availability Groups, FCIs): how many were found, how many are already on
+    the SLA or have one pending (skipped), how many get the SLA, and with the log backup properties how many already have them and how many
+    are updated, and the API calls each step takes."""
+    names = {'instance': 'SQL instances', 'ag': 'Availability Groups', 'fci': 'FCIs'}
+    set_ids = set(ikey(o['instanceId']) for o in props_already)
+    rows = []
+    for kind in KIND_ORDER:
+        objs = [o for o in apply_objects if sql_object_kind(o) == kind]
+        dec = [decision_by_id[ikey(o['instanceId'])] for o in objs]
+        row = {'objects': names[kind], 'found': len(objs), 'onSla': dec.count('AlreadyOnTarget'), 'slaPending': dec.count('SkippedPending'),
+               'toAssign': dec.count('Assign')}
+        if props_on:
+            row['propsAlreadySet'] = sum(1 for o in objs if ikey(o['instanceId']) in set_ids)
+            row['propsToUpdate'] = sum(1 for o in objs if ikey(o['instanceId']) in props_needed)
+            row['updateCalls'] = sum(1 for g in update_groups if any(sql_object_kind(o) == kind for o in g))
+        row['assignCalls'] = sum(1 for g in assign_groups if any(sql_object_kind(o) == kind for o in g))
+        rows.append(row)
+    total = {'objects': 'Total'}
+    for key in rows[0]:
+        if key != 'objects':
+            total[key] = sum(r[key] for r in rows)
+    rows.append(total)
+    say('')
+    say('  By kind of object:')
+    print_table(rows, ['objects', 'found', 'onSla', 'slaPending', 'toAssign'] + (['propsAlreadySet', 'propsToUpdate', 'updateCalls'] if props_on else []) + ['assignCalls'])
+    if props_on and ctx.args.force_sql_properties_update:
+        say('  --force-sql-properties-update: the properties are sent for every object that is assigned.')
 
 
 def plan_property_updates(ctx, objects):
@@ -2535,6 +2828,128 @@ def plan_property_updates(ctx, objects):
             for o in host_objects:
                 needs[ikey(o['instanceId'])] = True
     return ([o for o in objects if needs[ikey(o['instanceId'])]], [o for o in objects if not needs[ikey(o['instanceId'])]])
+
+
+### SQL INVENTORY (--get-sql-inventory) ###
+
+SQL_INVENTORY_COLUMNS = ['cluster', 'host', 'rbsState', 'kind', 'object', 'objectId', 'agInfo', 'slaAssignment', 'effectiveSla', 'pendingSla',
+                         'hasLogConfigFromSla', 'hostLogRetention', 'logBackupFrequencyInSeconds', 'logBackupRetentionInHours', 'copyOnly',
+                         'needsPropertiesUpdate', 'clusterId', 'hostId']
+
+
+def sla_filter_match(obj, spec):
+    """True when the object's effective SLA is the one --sla-name / --sla-id asked for (NO_ASSIGNMENT: not assigned directly)."""
+    state = obj.get('state') or {}
+    effective = dig(state, 'effectiveSlaDomain', 'id')
+    if spec['type'] == 'protectWithSlaId':
+        return ieq(effective, spec['slaId'])
+    if spec['type'] == 'doNotProtect':
+        return ieq(effective, 'DO_NOT_PROTECT')
+    return not ieq(state.get('slaAssignment'), 'Direct')
+
+
+def read_sql_inventory(ctx, spec=None):
+    """Every SQL instance, Availability Group and FCI on --cluster-name (every cluster when it is not given), from the bulk listings, with the
+    log backup configuration RSC shows for each. spec (an SLA from resolve_sla_spec) keeps only the objects with that effective SLA. An
+    instance is listed whatever its Availability Group, since this is an inventory and not a plan. Returns the objects (dicts as elsewhere)."""
+    ctx.bulk_configs = {}
+    say('Reading every SQL host%s in one listing' % ((' on cluster %s' % ctx.args.cluster_name) if ctx.cluster_id else ' on every cluster'))
+    started = time.monotonic()
+    nodes = fetch_sql_hosts_bulk(ctx)
+    say('  %d SQL host(s), read in %ds' % (len(nodes), round(time.monotonic() - started)))
+    host_objs = []
+    skipped = []
+    for node in nodes:
+        host = bulk_host_object(ctx, node)
+        if host is None:
+            # no instances of its own: a node of an FCI (its instances are under the cluster), which add_failover_clusters picks up
+            skipped.append({'host': node['name'], 'status': 'SkippedNoInstances', 'rbsState': rbs_state_of(node), 'reason': 'SQL host has no SQL instances'})
+        else:
+            host_objs.append(host)
+    instance_objects = [o for h in host_objs for o in h['instances']]        # before the FCI and AG checks replace some of them
+    if not ctx.args.skip_fci_check:
+        say('Reading the SQL Failover Cluster Instance (FCI) inventory')
+        ctx.fci_notes = add_failover_clusters(ctx, host_objs, skipped)
+    if host_objs and not ctx.args.skip_ag_check:
+        say('Reading the Availability Groups')
+        ctx.ag_notes = add_availability_groups_bulk(ctx, host_objs)
+    others = [o for h in host_objs for o in h['instances'] if o.get('isAg') or o.get('isFci')]
+    objects = [group[0] for _, group in group_by(instance_objects + others, lambda o: ikey(o['instanceId']))]
+    attach_log_configs(ctx, objects)
+    if spec is not None:
+        objects = [o for o in objects if sla_filter_match(o, spec)]
+    return objects
+
+
+def run_get_sql_inventory(ctx):
+    """--get-sql-inventory: read-only. Write every SQL object on the cluster (or on every cluster) with its SLA and each log backup setting to
+    <prefix>sql_inventory-<timestamp>.csv, narrowed to one cluster by --cluster-name and to one SLA by --sla-name / --sla-id."""
+    args = ctx.args
+    for attr, flag in (('assign', '--assign'), ('check_apply_csv_status', '--check-apply-csv-status'), ('apply_sql_properties_only', '--apply-sql-properties-only'),
+                       ('hosts', '--hosts'), ('host_csv_path', '--host-csv-path'), ('inventory_csv', '--inventory-csv'),
+                       ('sql_sla_name', '--sql-sla-name'), ('sql_sla_id', '--sql-sla-id'), ('fileset_sla_name', '--fileset-sla-name'),
+                       ('fileset_sla_id', '--fileset-sla-id'), ('fileset_name', '--fileset-name'), ('fileset_template_id', '--fileset-template-id'),
+                       ('sql_lookup', '--sql-lookup')):
+        if getattr(args, attr):
+            die('--get-sql-inventory reads the whole inventory and changes nothing. Narrow it with --cluster-name and --sla-name / --sla-id, it cannot be combined with %s.' % flag)
+    if not args.rsc_service_account_json:
+        die('--rsc-service-account-json is required.')
+    if args.sla_name and args.sla_id:
+        die('Specify either --sla-name or --sla-id, not both.')
+    ctx.workload = 'SQL'
+    ctx.inventory_path = None
+    ctx.host_names = []
+    ctx.date_string = datetime.now().strftime('%Y-%m-%d_%H%M%S')
+    configure_tls(ctx)
+    authenticate(ctx)
+    ctx.cluster_id = get_cluster_id_by_name(ctx, args.cluster_name) if args.cluster_name else None
+    if ctx.cluster_id:
+        say("Limiting the inventory to cluster '%s' (%s)" % (args.cluster_name, ctx.cluster_id))
+    spec = resolve_sla_spec(ctx, args.sla_name, args.sla_id) if (args.sla_name or args.sla_id) else None
+    if spec:
+        say("Limiting the inventory to objects whose effective SLA is '%s'" % spec['label'])
+
+    objects = read_sql_inventory(ctx, spec)
+    names = {'instance': 'SQL instance', 'ag': 'Availability Group', 'fci': 'FCI'}
+    rows = []
+    for o in objects:
+        cfg = o.get('logConfig') or {}
+        rows.append({
+            'cluster': o['clusterName'], 'host': o['hostName'], 'rbsState': o.get('rbsState') or 'unknown', 'kind': names[sql_object_kind(o)],
+            'object': o['instanceName'], 'objectId': o['instanceId'], 'agInfo': ag_info_text(o), 'slaAssignment': o['assignment'],
+            'effectiveSla': o['currentSla'], 'pendingSla': dig(o, 'state', 'pendingSla', 'name') or '',
+            'hasLogConfigFromSla': fmt_cfg(cfg.get('hasLogConfigFromSla')), 'hostLogRetention': fmt_cfg(cfg.get('hostLogRetention')),
+            'logBackupFrequencyInSeconds': fmt_cfg(cfg.get('logBackupFrequencyInSeconds')),
+            'logBackupRetentionInHours': fmt_cfg(cfg.get('logBackupRetentionInHours')), 'copyOnly': fmt_cfg(cfg.get('copyOnly')),
+            'needsPropertiesUpdate': 'no' if properties_satisfied(ctx, o) else 'yes', 'clusterId': o['clusterId'], 'hostId': o['hostId'],
+        })
+    rows.sort(key=lambda r: (str(r['cluster']).casefold(), str(r['host']).casefold(), str(r['kind']), str(r['object']).casefold()))
+    path = '%ssql_inventory-%s.csv' % (args.csv_output_prefix, ctx.date_string)
+    write_csv(path, rows, SQL_INVENTORY_COLUMNS)
+
+    say('')
+    say('Summary', 'cyan')
+    summary = []
+    for kind in KIND_ORDER:
+        objs = [o for o in objects if sql_object_kind(o) == kind]
+        summary.append({'objects': names[kind] + 's' if kind != 'fci' else 'FCIs', 'found': len(objs),
+                        'logConfigFromSla': sum(1 for o in objs if fmt_cfg((o.get('logConfig') or {}).get('hasLogConfigFromSla')) == 'true'),
+                        'notFromSla': sum(1 for o in objs if fmt_cfg((o.get('logConfig') or {}).get('hasLogConfigFromSla')) == 'false'),
+                        'unknown': sum(1 for o in objs if not o.get('logConfig')),
+                        'needsUpdate': sum(1 for o in objs if not properties_satisfied(ctx, o))})
+        summary[-1]['mixed'] = summary[-1]['found'] - summary[-1]['logConfigFromSla'] - summary[-1]['notFromSla'] - summary[-1]['unknown']   # an FCI whose instances differ
+    summary.append({'objects': 'Total', 'found': len(objects), 'logConfigFromSla': sum(r['logConfigFromSla'] for r in summary),
+                    'notFromSla': sum(r['notFromSla'] for r in summary), 'unknown': sum(r['unknown'] for r in summary),
+                    'mixed': sum(r['mixed'] for r in summary), 'needsUpdate': sum(r['needsUpdate'] for r in summary)})
+    print_table(summary, ['objects', 'found', 'logConfigFromSla', 'notFromSla', 'mixed', 'unknown', 'needsUpdate'])
+    if not ctx.cluster_id:
+        by_cluster = [{'cluster': name or '', 'objects': len(group)} for name, group in group_by(sorted(objects, key=lambda o: str(o['clusterName']).casefold()), lambda o: o['clusterName'])]
+        print_table(by_cluster, ['cluster', 'objects'])
+    if not objects:
+        say('No SQL objects were found%s.' % (' with that SLA' if spec else ''), 'yellow')
+    say('SQL inventory (%d object(s), nothing was changed) written to:' % len(rows), 'green')
+    say('  %s' % os.path.abspath(path), 'green')
+    return 0
 
 
 ### HOST CSV ###
@@ -3256,7 +3671,7 @@ def run_check_apply_csv_status(ctx):
                        ('sql_sla_name', '--sql-sla-name'), ('sql_sla_id', '--sql-sla-id'),
                        ('fileset_sla_name', '--fileset-sla-name'), ('fileset_sla_id', '--fileset-sla-id'),
                        ('fileset_name', '--fileset-name'), ('fileset_template_id', '--fileset-template-id'),
-                       ('apply_sql_properties_only', '--apply-sql-properties-only')):
+                       ('apply_sql_properties_only', '--apply-sql-properties-only'), ('get_sql_inventory', '--get-sql-inventory')):
         if getattr(args, attr):
             die('--check-apply-csv-status only reads an Apply CSV and checks it, so it cannot be combined with %s.' % flag)
     if not args.rsc_service_account_json:
@@ -3360,13 +3775,19 @@ def print_usage_summary():
     say('FILESETS', 'cyan')
     say('  --fileset-name (or --fileset-template-id) must already exist. Hosts without it get it applied first.')
     say('')
+    say('SQL INVENTORY', 'cyan')
+    say('  python3 set_sla_sql_fileset.py --rsc-service-account-json ./rsc-sa.json --get-sql-inventory [--cluster-name cluster01] [--sla-name Gold]')
+    say('  Read-only: every SQL instance, AG and FCI with its SLA and each log backup setting, in sql_inventory-<time>.csv (its path is printed at the end).')
+    say('')
     say('SQL LOG BACKUP PROPERTIES', 'cyan')
     say('  Before the SLA is assigned to SQL objects, hasLogConfigFromSla true is sent for them (copyOnly and hostLogRetention only when you set')
     say('  them: --sql-copy-only, --sql-host-log-retention, or copyOnly / hostLogRetention columns in the host CSV). The log backup configuration')
     say('  RSC shows is read before and after, and is in the Apply CSV. Turn it off with --skip-sql-properties-update.')
     say('  Objects that already have an SLA: python3 set_sla_sql_fileset.py --rsc-service-account-json ./rsc-sa.json --apply-sql-properties-only --host-csv-path ./hosts.csv --cluster-name cluster01')
-    say('  It skips objects that already have the properties (--force-sql-properties-update sends them anyway) and, with 20 or more hosts')
-    say('  listed, reads the inventory in bulk (one listing of the cluster) instead of one query per host. Default batch: 20 objects per call.')
+    say('  It skips objects that already have the properties (--force-sql-properties-update sends them anyway; a normal run skips them too and still assigns the SLA) and, with 20 or more hosts')
+    say('  listed, reads the inventory in bulk (one listing of the cluster) instead of one query per host. Default batch: 50 objects per call.')
+    say('  A properties call that fails with a server error (after a success RSC rejects calls for about 2 to 2.5 minutes) is sent again after 30')
+    say('  seconds, up to 7 times (--properties-retries, --properties-retry-wait-sec). Each retry prints the retry number and how many are left.')
     say('')
     say('FROM AN INVENTORY', 'cyan')
     say('  Add --inventory-csv <file> (written by the PowerShell script, -getSqlInventory / -getFilesetInventory).')
@@ -3421,8 +3842,8 @@ def build_parser():
     parser.add_argument('--fileset-sla-id', help='SLA Domain ID for the fileset pass only. Overrides --sla-name / --sla-id for filesets.')
     parser.add_argument('--assign-mutation', type=ci_choice(['AssignSla', 'AssignSlasForSnappableHierarchies']), default='AssignSla', help='GraphQL mutation used to assign the SLA. Default: AssignSla')
     parser.add_argument('--apply-mode', type=ci_choice(['Bulk', 'Single']), default='Bulk', help='Bulk sends up to --batch-size objects per call, Single sends one call per host. Default: Bulk')
-    parser.add_argument('--batch-size', type=int, default=None, help='Maximum objects per call with --apply-mode Bulk. A call holds one kind of object (SQL instances, Availability Groups, FCIs, or filesets) on one cluster. Default: 20 for a SQL pass that sends the log backup properties (and with --apply-sql-properties-only), otherwise 50')
-    parser.add_argument('--ag-batch-size', type=int, default=10, help='Maximum Availability Groups per call with --apply-mode Bulk (SQL only). Availability Groups are slow to update, so they get a smaller batch than --batch-size. Default: 10')
+    parser.add_argument('--batch-size', type=int, default=None, help='Maximum objects per call with --apply-mode Bulk. A call holds one kind of object (SQL instances, Availability Groups, FCIs, or filesets) on one cluster. Default: 50')
+    parser.add_argument('--ag-batch-size', type=int, default=50, help='Maximum Availability Groups per call with --apply-mode Bulk (SQL only). Default: 50, the same as --batch-size. An AG call took 90 to 160 seconds whether it held 1 AG or 18, so a big batch costs no extra time. Lower it if calls time out (the script waits up to 300 seconds for a call).')
     parser.add_argument('--assign-log', action='store_true', help='Write the details of every assignment call, and for SQL every log backup properties call, to <prefix><workload>_sla_assign_log-<timestamp>.txt (<prefix>sql_properties_log-<timestamp>.txt with --apply-sql-properties-only)')
     parser.add_argument('--skip-polling', '--no-wait', dest='skip_polling', action='store_true', help='Submit the assignments and exit without polling. The state is recorded as Submitted.')
     parser.add_argument('--recheck-fileset-ids', action='store_true', help='Fileset hosts: after applying the template, look each host up again instead of using the returned fileset IDs.')
@@ -3440,8 +3861,11 @@ def build_parser():
     parser.add_argument('--skip-sql-properties-update', action='store_true', help='SQL only: do not update the log backup properties before the SLA is assigned (by default hasLogConfigFromSla true is sent first, for the objects being assigned).')
     parser.add_argument('--sql-copy-only', type=ci_choice(['true', 'false']), metavar='true|false', help='SQL log backup properties: send copyOnly true or false for every object. Left out of the update when not given. A copyOnly cell in the host CSV overrides it for that host.')
     parser.add_argument('--sql-host-log-retention', type=int, metavar='SECONDS', help='SQL log backup properties: send hostLogRetention for every object, in seconds (how long RSC waits before it deletes log files from the host, not the retention of the log backups): a positive number, -1 (delete log files immediately) or -2 (keep all log files). Left out of the update when not given. A hostLogRetention cell in the host CSV overrides it for that host.')
-    parser.add_argument('--force-sql-properties-update', action='store_true', help='With --apply-sql-properties-only: update every object, including those whose log backup configuration already is what the update would set (by default those are left alone and shown as AlreadySet).')
-    parser.add_argument('--sql-lookup', type=ci_choice(['auto', 'bulk', 'per-host']), help='With --apply-sql-properties-only: how the SQL inventory is read. bulk lists every SQL host and Availability Group of the cluster once and matches your hosts locally (with the log backup configuration, no query per host). per-host queries each listed host. auto (the default) uses bulk when %d or more hosts are listed.' % BULK_LOOKUP_MIN_HOSTS)
+    parser.add_argument('--force-sql-properties-update', action='store_true', help='Update the log backup properties of every object, including those whose log backup configuration already is what the update would set. By default those are left alone and shown as AlreadySet (with an SLA assignment they are still assigned the SLA). Applies to the SQL pass of a normal run and to --apply-sql-properties-only.')
+    parser.add_argument('--sql-lookup', type=ci_choice(['auto', 'bulk', 'per-host']), help='How the SQL inventory is read, for the SQL pass of a normal run and for --apply-sql-properties-only. bulk lists every SQL host, Availability Group and FCI of the cluster once and matches your hosts locally (with the log backup configuration, no query per host). per-host queries each listed host. auto (the default) uses bulk when %d or more hosts are listed.' % BULK_LOOKUP_MIN_HOSTS)
+    parser.add_argument('--properties-retries', type=int, default=DEFAULT_PROPERTIES_RETRIES, help='SQL log backup properties: how many times a call that fails with a server error (HTTP 5xx, or GraphQL code 5xx such as "An unexpected internal error occurred") is sent again. After a successful call RSC rejected the next calls for about 2 to 2.5 minutes, each after 30 seconds, and a rejected call changes nothing. Default: %d (about %d minutes with the wait and the 30 seconds a rejected call takes). 0 turns it off.' % (DEFAULT_PROPERTIES_RETRIES, DEFAULT_PROPERTIES_RETRIES))
+    parser.add_argument('--properties-retry-wait-sec', type=int, default=DEFAULT_PROPERTIES_RETRY_WAIT, help='SQL log backup properties: seconds to wait before a failed call is sent again. Default: %d' % DEFAULT_PROPERTIES_RETRY_WAIT)
+    parser.add_argument('--get-sql-inventory', action='store_true', help='Read-only: write every SQL instance, Availability Group and FCI with its SLA and each log backup setting (hasLogConfigFromSla, hostLogRetention, log backup frequency and retention, copyOnly) to <prefix>sql_inventory-<timestamp>.csv, and print where the file is. Reads the whole inventory in bulk. --cluster-name narrows it to one cluster (otherwise every cluster), --sla-name / --sla-id to the objects with that effective SLA. Needs no host list and no --assign.')
     parser.add_argument('--skip-confirm', action='store_true', help='Skip the confirmation prompt (y or yes).')
     return parser
 
@@ -3458,6 +3882,8 @@ def validate_and_collect_hosts(ctx):
         die('--batch-size must be 1 or greater.')
     if args.ag_batch_size < 1:
         die('--ag-batch-size must be 1 or greater.')
+    if args.properties_retries < 0 or args.properties_retry_wait_sec < 0:
+        die('--properties-retries and --properties-retry-wait-sec must be 0 or greater.')
     if not args.cluster_name:
         die('Runs need --cluster-name. Every lookup, and every assignment call, is on that one cluster.')
     if args.poll_interval_sec < 1:
@@ -3478,10 +3904,11 @@ def validate_and_collect_hosts(ctx):
         if args.sql_lookup and args.inventory_csv:
             die('--sql-lookup does not apply with --inventory-csv, which reads no live inventory.')
     else:
-        for flag, used in (('--force-sql-properties-update', args.force_sql_properties_update), ('--sql-lookup', args.sql_lookup)):
-            if used:
-                die('%s only applies with --apply-sql-properties-only.' % flag)
         ctx.workloads = {'sqlonly': ['SQL'], 'filesetonly': ['Fileset'], 'both': ['SQL', 'Fileset']}[args.assign.lower()]
+        if args.sql_lookup and ('SQL' not in ctx.workloads or args.inventory_csv):
+            die('--sql-lookup only applies to a SQL pass that reads the live inventory (not --assign filesetOnly, not --inventory-csv).')
+        if args.force_sql_properties_update and ('SQL' not in ctx.workloads or args.skip_sql_properties_update):
+            die('--force-sql-properties-update only applies to a SQL pass that updates the log backup properties.')
     if args.sql_copy_only or args.sql_host_log_retention is not None:
         if 'SQL' not in ctx.workloads:
             die('--sql-copy-only and --sql-host-log-retention only apply to the SQL pass (--assign sqlOnly or both).')
@@ -3697,10 +4124,11 @@ def run_pass(ctx, workload, target_spec):
         except Exception as exc:
             say('DEBUG inventory failed: %s' % exc, 'yellow')
 
-    if ctx.inventory_path:
+    ctx.bulk_configs = None
+    if ctx.workload == 'SQL':
+        host_objs, pending_hosts, skipped_hosts = resolve_sql_hosts(ctx)
+    elif ctx.inventory_path:
         host_objs, pending_hosts, skipped_hosts = resolve_from_inventory(ctx)
-    elif ctx.workload == 'SQL':
-        host_objs, pending_hosts, skipped_hosts = resolve_live_sql(ctx)
     else:
         host_objs, pending_hosts, skipped_hosts = resolve_live_fileset(ctx)
 
@@ -3743,9 +4171,14 @@ def run_pass(ctx, workload, target_spec):
     call_count = len(get_call_groups(todo_objects, args.apply_mode, effective_batch_size(ctx), args.ag_batch_size))
     # SQL log backup properties are updated only for the objects that will be assigned, so an object skipped above is not touched
     props_on = ctx.workload == 'SQL' and not args.skip_sql_properties_update
+    props_to_send, props_already = [], []
     if props_on and todo_objects:
-        say('Reading the log backup configuration of %d object(s) to be assigned' % len(todo_objects))
-        load_log_configs(ctx, todo_objects, 'logConfig')
+        attach_log_configs(ctx, todo_objects)
+        # an object that already shows the properties is not updated (it is still assigned), --force-sql-properties-update updates all
+        props_to_send, props_already = plan_property_updates(ctx, todo_objects)
+    props_needed = set(ikey(o['instanceId']) for o in props_to_send)
+    assign_groups = get_call_groups(todo_objects, args.apply_mode, effective_batch_size(ctx), args.ag_batch_size)
+    update_groups = [[o for o in g if ikey(o['instanceId']) in props_needed] for g in assign_groups]
 
     # Show the plan
     say('')
@@ -3754,7 +4187,8 @@ def run_pass(ctx, workload, target_spec):
     if ctx.inventory_path:
         say('  Source:                   Inventory CSV (%s)' % ctx.inventory_path)
     else:
-        say('  Source:                   Live RSC lookup')
+        say('  Source:                   Live RSC lookup%s' % ((', bulk listings' if ctx.bulk_configs is not None else ', one query per host')
+                                                               if ctx.workload == 'SQL' else ''))
     say('  Workload:                 %s' % ctx.workload)
     say('  Assign mutation:          %s' % args.assign_mutation)
     say('  Target SLA:               %s' % target_spec['label'])
@@ -3769,6 +4203,8 @@ def run_pass(ctx, workload, target_spec):
     if ctx.workload == 'Fileset':
         say('  Fileset template:         %s' % ctx.fileset_name)
     print_plan_counts(ctx, host_objs, need_template_hosts, skipped_hosts, apply_objects, todo_objects, on_target_count, pending_count)
+    if ctx.workload == 'SQL':
+        print_sql_assign_summary(ctx, apply_objects, decision_by_id, props_needed, props_already, assign_groups, update_groups, props_on)
     if ctx.workload == 'SQL' and ctx.fci_notes:
         print_fci_notes(ctx.fci_notes, len(ctx.host_names) or len(host_objs))
     if ctx.workload == 'SQL' and ctx.ag_notes:
@@ -3784,7 +4220,8 @@ def run_pass(ctx, workload, target_spec):
             say('    Objects with an SLA already pending (%d): %s' % (len(skipped_pending_objs), listing), 'yellow')
     say('  API calls to assign:      %d (plus any for the new filesets)' % call_count)
     if props_on:
-        say('  API calls to update:      %d (log backup properties, each before its assign call)' % count_property_calls(get_call_groups(todo_objects, args.apply_mode, effective_batch_size(ctx), args.ag_batch_size)))
+        say('  Log backup properties:    %d already set (not updated, the SLA is still assigned), %d to update' % (len(props_already), len(props_to_send)))
+        say('  API calls to update:      %d (log backup properties, each before its assign call)' % count_property_calls(update_groups))
     say('')
     action_text = {'AlreadyOnTarget': 'Skip: on target', 'SkippedPending': 'Skip: pending'}
     plan_rows = [{
@@ -3805,8 +4242,9 @@ def run_pass(ctx, workload, target_spec):
         say('')
     if props_on and todo_objects:
         say('Log backup configuration in RSC now, and what is sent before the SLA is assigned (RSC shows -2 and -3 for the frequency and retention while the SLA supplies them):')
-        print_log_config_table(ctx, todo_objects)
-        for text in property_conflicts(ctx, todo_objects):
+        print_log_config_table(ctx, todo_objects, dict(
+            [(ikey(o['instanceId']), 'Update') for o in props_to_send] + [(ikey(o['instanceId']), 'Skip: already set') for o in props_already]))
+        for text in property_conflicts(ctx, props_to_send):
             say('WARNING: %s' % text, 'yellow')
     if todo_objects or need_template_hosts:
         say("'%s' will be assigned to %d object(s). Existing snapshots are retained. Nothing is reverted afterwards."
@@ -3858,8 +4296,10 @@ def run_pass(ctx, workload, target_spec):
     except Exception as exc:
         apply_error = exc
         say('Apply stopped: %s' % exc, 'red')
+    props_unconfirmed = []
     if props_on:
-        read_back_properties(ctx, todo_objects, results)
+        # the SLA polling is done: read the inventory once more and check that the updated objects show the properties
+        props_unconfirmed = confirm_final_status(ctx, todo_objects, results, set_status=False)
     apply_rows = list(results.values()) + template_rows
     apply_rows = sorted(apply_rows, key=lambda r: (str(r['host']).casefold(), str(r['object']).casefold()))
 
@@ -3892,7 +4332,8 @@ def run_pass(ctx, workload, target_spec):
             'callGroup': r['callGroup'], 'callSec': r['callSec'], 'effectiveSec': r['effectiveSec'],
             'status': r['status'], 'error': r['error'],
             'beforeLogConfig': r.get('beforeLogConfig', ''), 'propertiesStatus': r.get('propertiesStatus', ''),
-            'propertiesSec': r.get('propertiesSec'), 'propertiesSent': r.get('propertiesSent', ''),
+            'propertiesSec': r.get('propertiesSec'), 'propertiesRetries': r.get('propertiesRetries'), 'propertiesAt': r.get('propertiesAt', ''),
+            'propertiesSent': r.get('propertiesSent', ''),
             'propertiesError': r.get('propertiesError', ''), 'afterLogConfig': r.get('afterLogConfig', ''),
         })
     final_rows.extend(skip_row(ctx, target_spec, x) for x in skipped_hosts)
@@ -3917,9 +4358,10 @@ def run_pass(ctx, workload, target_spec):
     print_table(status_rows, ['status', 'Count'])
     prop_rows = [r for r in apply_rows if r.get('propertiesStatus')]
     if prop_rows:
-        say('Log backup properties: %d object(s) updated, %d failed (beforeLogConfig, propertiesSent and afterLogConfig are in the Apply CSV)' % (
-            sum(1 for r in prop_rows if r['propertiesStatus'] == 'Applied'), sum(1 for r in prop_rows if r['propertiesStatus'] != 'Applied')),
-            'red' if any(r['propertiesStatus'] != 'Applied' for r in prop_rows) else None)
+        say('Log backup properties: %d object(s) updated and confirmed, %d already set, %d not shown yet in the final inventory, %d failed (beforeLogConfig, propertiesSent and afterLogConfig are in the Apply CSV)' % (
+            sum(1 for r in prop_rows if r['propertiesStatus'] == 'Applied'), sum(1 for r in prop_rows if r['propertiesStatus'] == 'AlreadySet'),
+            sum(1 for r in prop_rows if r['propertiesStatus'] == 'Unconfirmed'), sum(1 for r in prop_rows if r['propertiesStatus'] == 'Failed')),
+            'red' if any(r['propertiesStatus'] == 'Failed' for r in prop_rows) else ('yellow' if any(r['propertiesStatus'] == 'Unconfirmed' for r in prop_rows) else None))
 
     problem_rows = [r for r in apply_rows if r['status'] in BAD_STATUSES]
     if problem_rows:
@@ -3945,7 +4387,12 @@ def run_pass(ctx, workload, target_spec):
         print_skipped_hosts(skipped_hosts, '  ')
         say('The reason for each host is in the Apply CSV (error column)%s: %s' % (
             ' and the host CSV' if ctx.host_csv else '', ctx.csv_apply_output), 'yellow')
-    if problem_rows or apply_error or skipped_hosts:
+    if props_unconfirmed:
+        say('NOTE: %d object(s) had their log backup properties update accepted by RSC, but the final inventory does not show it yet. It is not a '
+            'failure, RSC may still apply it. Rerun later: only what is still missing is sent, the SLA is already assigned.' % len(props_unconfirmed), 'yellow')
+        print_table([{'host': o['hostName'], 'object': o['instanceName'], 'propertiesStatus': 'Unconfirmed'} for o in props_unconfirmed],
+                    ['host', 'object', 'propertiesStatus'])
+    if problem_rows or apply_error or skipped_hosts or props_unconfirmed:
         return 1
     return 0
 
@@ -3956,12 +4403,14 @@ def main():
         return 0
     parser = build_parser()
     args = parser.parse_args()
-    if not args.assign and not args.check_apply_csv_status and not args.apply_sql_properties_only:
-        parser.error('the following arguments are required: --assign (or use --apply-sql-properties-only)')
+    if not args.assign and not args.check_apply_csv_status and not args.apply_sql_properties_only and not args.get_sql_inventory:
+        parser.error('the following arguments are required: --assign (or use --apply-sql-properties-only or --get-sql-inventory)')
     ctx = Ctx(args)
     try:
         if args.check_apply_csv_status:
             return run_check_apply_csv_status(ctx)
+        if args.get_sql_inventory:
+            return run_get_sql_inventory(ctx)
         return run(ctx)
     except Stop as exc:
         say('ERROR: %s' % exc, 'red')
