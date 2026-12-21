@@ -18,7 +18,19 @@
     # Logical volume names (used when irisName is empty)
     LVS = @('lv_ply', 'lv_relbld')
 
-    # Azure Managed Disk names to snapshot (must match exact disk resource names)
+    # Choose ONE way to select the source disks.
+
+    # Option 1: disk name prefix. Every data disk on sourceVM (in sourceResourceGroup) whose
+    # name starts with sourceDiskPrefix is snapshotted. Use this when the disk names carry a
+    # datestamp that changes. If sourceDiskPrefix is set, sourceDisks below is ignored.
+    sourceVM = ''
+    sourceDiskPrefix = ''
+    # Snapshot and cloned disk names are built from the disk name with everything after the
+    # prefix cut at the first occurrence of this string. e.g. '_' turns
+    # '<prefix>01_20260924082825' into '<prefix>01'. Leave empty to use the full disk name.
+    diskNameStripAfter = ''
+
+    # Option 2: Azure Managed Disk names to snapshot (must match exact disk resource names)
     sourceDisks = @('iris-data-lun01', 'iris-data-lun02')
 
     # Use Azure VM Restore Points instead of individual disk snapshots.
@@ -31,6 +43,10 @@
     # The collection is a persistent container that holds all restore points for the VM.
     restorePointCollectionSuffix = 'rubrik-rpc'
 
+    # Restore points will be named: <restorePointNamePrefix>-<dateString>
+    # Cleanup only deletes restore points matching this exact name pattern.
+    restorePointNamePrefix = 'rubrik-rp'
+
     # Base directory where all mount points live under
     MOUNT_BASE = '/epic'
 
@@ -42,6 +58,10 @@
     clonedDisksDaysToKeep = 7
 
     ### Azure ###
+
+    # Client ID of the user-assigned Managed Identity attached to the Proxy VM.
+    # Leave empty ('') to use a system-assigned Managed Identity.
+    managedIdentityClientId = ''
 
     # Source Disks - Subscription & Resource Group of the source disks
     sourceSubscriptionId = 'abcdefg-7820-42f8-b1cb-12345678'
@@ -121,6 +141,7 @@
     # See: https://learn.microsoft.com/en-us/azure/virtual-machines/disks-instant-access-snapshots
 
     # Set to $true to enable instant access snapshots
+    # Only applies when useRestorePoints is $false. It is ignored when restore points are used.
     useInstantSnapshots = $false
     # Duration in minutes the snapshot stays in InstantAccess state (60-300)
     instantAccessDurationMins = 60

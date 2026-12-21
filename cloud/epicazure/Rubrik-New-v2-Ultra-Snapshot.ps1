@@ -9,6 +9,18 @@ in Azure for v2 / Ultra SSDs.
 
 This script works with a PSD1 config file (see rubrik_az_config.psd1).
 
+The source disks are set in the config in one of two ways:
+  - sourceDiskPrefix (with sourceVM): the script finds every data disk on the source VM whose
+    name starts with the prefix. Useful when the disk names carry a datestamp that changes.
+    diskNameStripAfter (e.g. '_') cuts the disk name at the first occurrence of that string
+    after the prefix, so the snapshot and cloned disk names stay stable and short.
+    e.g. prefix 'vm-relvg_rp_src-prdvg' + strip '_' turns the disk
+    'vm-relvg_rp_src-prdvg01_20260924082825' into the base name 'vm-relvg_rp_src-prdvg01'.
+  - sourceDisks: an explicit list of exact disk names (used when sourceDiskPrefix is empty).
+Snapshots and cloned disks are named <base name>-<suffix>-<datestamp>. The script errors before
+the Epic freeze if a generated name exceeds the Azure 80 character limit or two disks share a
+base name. Cleanup and the Proxy VM detach only touch resources named exactly that way.
+
 Supports Azure Instant Access Snapshots for Ultra / v2 disks via useInstantSnapshots config flag.
 
 When useRestorePoints is enabled in the config, the script uses Azure VM Restore Points
@@ -29,6 +41,11 @@ if the disk config throws an error.
 
 The script performs the following tasks:
 
+0. Azure - Connect with the Managed Identity (user-assigned if managedIdentityClientId is set),
+   validate the source and target subscriptions, find the source disks on the source VM
+   (sourceDiskPrefix), look up the Proxy VM's zone, and check the generated names fit in 80
+   characters. This happens before the freeze so a bad config fails early.
+   Then clean up expired snapshots / restore points and cloned disks created by this script.
 1. SSH to PROD VM - Freeze IRIS ODB
    ** ssh <user>@<iris_host> 'sudo <instafreeze>'
    ** Also sends command via sleep to automatically 'instathaw' after x minutes
@@ -43,13 +60,14 @@ The script performs the following tasks:
    ** Restore points: creation is synchronous, then polls each disk restore
       point until completionPercent 100% and accessState Available
 5. Azure - Create new Managed Disks from the snapshots/disk restore points for the Proxy VM
+   ** Created in the Proxy VM's availability zone, not necessarily the source disk's zone
 6. Azure - Wait for Managed Disk to be ready
    ** Instant access: skipped, disk is immediately usable (reads served from snapshot)
    ** Standard: waits for background copy to reach 100%
 7. Proxy VM - Prep the VM for the refreshed Managed Disks
    ** Checks if mounted/active before unmounting (skips if not present)
-   ** unmount <mount_points>
-   ** vgchange -an <volume_groups>
+   ** unmount <mount_points> - exits (41) before the detach if an unmount fails
+   ** vgchange -an <volume_groups> - exits (42) before the detach if a VG fails to deactivate
 8. Azure - Find Managed Disks matching source disk names on the Proxy VM, detach them
 9. Azure - Attach the newly cloned Managed Disks onto the Proxy VM
 10. Proxy VM - Re-Mount the refreshed Managed Disks
@@ -64,19 +82,50 @@ but appended with a 'suffix' and datestamped.
 Written by Steven Tong for usage with Rubrik
 GitHub: stevenctong
 Date: 8/30/24
-Updated: 7/29/26
+Updated: 12/21/26
+
+EXIT CODES:
+  0  Success
+  1  Required Az module missing
+  2  Source subscription not found (lists the subscriptions the Managed Identity can see)
+  3  Target subscription not found (same listing)
+  4  Source disk config error: missing sourceVM, no disk source set, source VM not found,
+     or no data disk matches sourceDiskPrefix
+  5  Restore points: a source disk is not attached to a VM, or the disks are on different VMs
+  6  Restore points: existing collection belongs to a different VM
+  7  Restore points: Azure limit of 3 per VM per hour reached
+  8  Restore points: Azure VM Agent is not ready on the source VM
+  9  Generated snapshot/disk name is over 80 characters, or two disks share a base name
+  10 Failed to create a snapshot or restore point, or a source disk was not found
+  11 Snapshot provisioning failed
+  12 Timed out waiting for snapshots / disk restore points, or an existing one was not found
+  13 Proxy VM not found
+  20 Too many retries creating a Managed Disk
+  21 Timed out waiting for a cloned Managed Disk background copy
+  30 Unhandled error creating a Managed Disk
+  40 Failed to detach disks from the Proxy VM
+  41 Failed to unmount a file system on the Proxy VM (exits before the detach)
+  42 Failed to deactivate a volume group on the Proxy VM (exits before the detach)
+  50 Failed to attach disks to the Proxy VM
+  61 Failed to activate a volume group
+  63 Failed to mount a file system
+  64 Failed to mount a file system on retry
 
 PRE-REQUISITES:
 1. IRIS PROD VM has the Proxy VM keys as 'authorized_keys' for SSH commands
 2. Mount points created on the Proxy VM - we will use dev-mapper to mount
 3. Proxy VM is built with option to "Support Premium SSDs" and also placed
-   in a specific Availability Zone that supports v2 / Ultra disks
+   in a specific Availability Zone that supports v2 / Ultra disks. Cloned disks
+   are created in the Proxy VM's zone, which can differ from the source VM's zone.
 4. Azure authentication - the script runs from the Proxy VM using a
    Managed Identity (MI) with a Custom Role. Setup steps:
 
    a. Create a User-assigned Managed Identity and attach it to the Proxy VM:
       - Go to Managed Identities -> Create a new User-assigned MI
       - Go to the Proxy VM -> Identity -> User assigned -> Add the MI
+      - Set managedIdentityClientId in the config file to the MI's Client ID
+        (Managed Identity -> Overview -> Client ID). If left empty, the script
+        uses the system-assigned MI instead.
 
    b. Create a Custom Role with the following permissions:
 
@@ -173,8 +222,40 @@ if (-not (Test-Path variable:useRestorePoints)) {
 if (-not (Test-Path variable:restorePointCollectionSuffix)) {
   $restorePointCollectionSuffix = 'rubrik-rpc'
 }
+if (-not (Test-Path variable:restorePointNamePrefix)) {
+  $restorePointNamePrefix = 'rubrik-rp'
+}
 if (-not (Test-Path variable:restorePointDaysToKeep)) {
   $restorePointDaysToKeep = 7
+}
+if (-not (Test-Path variable:managedIdentityClientId)) {
+  $managedIdentityClientId = ''
+}
+
+# Source disk selection: either a disk name prefix (resolved against the source VM) or an explicit list
+if (-not (Test-Path variable:sourceVM)) {
+  $sourceVM = ''
+}
+if (-not (Test-Path variable:sourceDiskPrefix)) {
+  $sourceDiskPrefix = ''
+}
+if (-not (Test-Path variable:diskNameStripAfter)) {
+  $diskNameStripAfter = ''
+}
+if (-not (Test-Path variable:sourceDisks)) {
+  $sourceDisks = @()
+}
+if ($sourceDiskPrefix -and -not $sourceVM) {
+  Write-Error "sourceDiskPrefix is set but sourceVM is empty. Set sourceVM in the config file to the name of the source VM."
+  exit 4
+}
+if ($sourceDiskPrefix -and -not $executeConnectToAzure) {
+  Write-Error "sourceDiskPrefix requires executeConnectToAzure = `$true because the disks are looked up on the source VM."
+  exit 4
+}
+if (-not $sourceDiskPrefix -and $sourceDisks.Count -eq 0) {
+  Write-Error "No source disks configured. Set sourceDiskPrefix (and sourceVM) or sourceDisks in the config file."
+  exit 4
 }
 
 # Log path derived from config values + date
@@ -215,20 +296,21 @@ Write-Host "  Azure disk detach: $executeAzureDiskDetach"
 Write-Host "  Azure disk attach: $executeAzureDiskAttach"
 Write-Host "  Proxy mount: $executeProxyMountCommands"
 Write-Host "  Copy tags from source disk: $copyTagsFromSource"
-Write-Host "  Use Restore Points: $useRestorePoints (source disks: $($sourceDisks.Count))"
+Write-Host "  Use Restore Points: $useRestorePoints"
 if ($useRestorePoints) {
   Write-Host "  Restore Point consistency: ApplicationConsistent"
   Write-Host "  Restore Point collection suffix: $restorePointCollectionSuffix"
+  Write-Host "  Restore Point name prefix: $restorePointNamePrefix"
   Write-Host "  Restore Point days to keep: $restorePointDaysToKeep"
 }
-Write-Host ""
-
-if (-not $useRestorePoints -and $sourceDisks.Count -ge 2) {
-  Write-Host "  RECOMMENDATION: $($sourceDisks.Count) source disks detected. Consider setting" -foregroundcolor yellow
-  Write-Host "  useRestorePoints = `$true in the config file for cross-disk write-order" -foregroundcolor yellow
-  Write-Host "  consistency via Azure VM Restore Points." -foregroundcolor yellow
-  Write-Host ""
+if ($sourceDiskPrefix) {
+  Write-Host "  Source VM: $sourceVM"
+  Write-Host "  Source disk prefix: $sourceDiskPrefix"
+  Write-Host "  Disk name strip after: '$diskNameStripAfter'"
+} else {
+  Write-Host "  Source disks (explicit list): $($sourceDisks.Count)"
 }
+Write-Host ""
 
 # Delete log files older than 60 days
 $logRetentionDays = 60
@@ -277,7 +359,8 @@ $DEVMAPPER_LIST = @(for ($i = 0; $i -lt $VG_LIST.count; $i++) {
 ##### END - VARIABLES #####
 
 # Deletes Azure snapshots or Managed Disks older than a cutoff date.
-# Parses the embedded yyyy-MM-dd_HHmm timestamp from the resource name.
+# Only touches resources named exactly <base name>-<NameSuffix>-<yyyy-MM-dd_HHmm>,
+# i.e. the ones this script creates. Anything else in the resource group is left alone.
 function Remove-ExpiredAzureResources {
   param (
     [string]$ResourceGroup,
@@ -287,16 +370,15 @@ function Remove-ExpiredAzureResources {
     [int]$RetentionDays,
     [ValidateSet('snapshot','disk')]
     [string]$ResourceType,
-    [array]$SourceDisks
+    [array]$BaseNames
   )
   $deletedCount = 0
   $keptCount = 0
   $groupedResources = @{}
-  foreach ($disk in $SourceDisks) {
-    $matchName = "${disk}-${NameSuffix}"
-    $matched = $Resources | Where-Object { $_.Name -match $matchName }
-    foreach ($resource in $matched) {
-      if ($resource.Name -match '(\d{4}-\d{2}-\d{2}_\d{4})') {
+  foreach ($baseName in $BaseNames) {
+    $namePattern = '^' + [regex]::Escape($baseName) + '-' + [regex]::Escape($NameSuffix) + '-(\d{4}-\d{2}-\d{2}_\d{4})$'
+    foreach ($resource in $Resources) {
+      if ($resource.Name -match $namePattern) {
         $dateKey = $matches[1]
         $dateStamp, $time = $dateKey -split '_'
         $time = $time.Insert(2, ':')
@@ -433,26 +515,172 @@ function Invoke-AttachDetachDataDisks {
   return @{ Success = $false; Error = "Failed after $MaxRetries retries" }
 }
 
+# Lists every subscription the current identity (Managed Identity) can see.
+# Used to help troubleshoot a "subscription not found" error. Only subscriptions where
+# the identity has at least one role assignment are returned by Get-AzSubscription.
+function Show-AzVisibleSubscriptions {
+  Write-Host ""
+  Write-Host "These are all the subscriptions the current Managed Identity can see:" -foregroundcolor yellow
+  try {
+    $visibleSubs = @(Get-AzSubscription -ErrorAction Stop)
+    if ($visibleSubs.Count -eq 0) {
+      Write-Host "  (none) - the Managed Identity has no role assignment on any subscription" -foregroundcolor red
+    } else {
+      $visibleSubs | Format-Table Name, Id, State, TenantId -AutoSize | Out-String -Width 200 | Write-Host
+    }
+  } catch {
+    Write-Host "  Unable to list subscriptions: $($_.Exception.Message)" -foregroundcolor red
+  }
+  Write-Host "Check the subscription IDs in the config file and the Managed Identity role assignments." -foregroundcolor yellow
+}
+
 #### Login to Azure and initialization of some variables ####
 
 $currentTime = Get-Date -format "yyyy-MM-dd HH:mm"
 $emailBody = "${currentTime}: Starting Azure snapshot script $irisName `n"
 
 if ($executeConnectToAzure) {
-  $azLogin = Connect-AzAccount -Identity -ErrorAction Stop
+  # A user-assigned Managed Identity requires its client ID to be passed as -AccountId.
+  # With no client ID configured, the system-assigned Managed Identity is used.
+  $connectParams = @{ Identity = $true; ErrorAction = 'Stop' }
+  if ($managedIdentityClientId) {
+    $connectParams.AccountId = $managedIdentityClientId
+    Write-Host "Connecting to Azure with user-assigned Managed Identity, client ID: $managedIdentityClientId"
+  } else {
+    Write-Host "Connecting to Azure with system-assigned Managed Identity"
+  }
+  $azLogin = Connect-AzAccount @connectParams
   Write-Host "Logged in as: $($azLogin.Context.Account.Id), Tenant: $($azLogin.Context.Tenant.Id)" -foregroundcolor green
-  $azCtx = Set-AzContext -subscription $sourceSubscriptionId -ErrorAction Stop
+  try {
+    $azCtx = Set-AzContext -subscription $sourceSubscriptionId -ErrorAction Stop
+  } catch {
+    Write-Host "Subscription not found: $sourceSubscriptionId (source subscription) - $($_.Exception.Message)" -foregroundcolor red
+    Show-AzVisibleSubscriptions
+    exit 2
+  }
   Write-Host "Subscription context set to: $($azCtx.Subscription.Name) ($sourceSubscriptionId)" -foregroundcolor green
+  # Validate the target subscription now, rather than after the snapshot and clone steps
+  if ($targetSubscriptionId -ne $sourceSubscriptionId) {
+    try {
+      $targetSub = Get-AzSubscription -SubscriptionId $targetSubscriptionId -ErrorAction Stop
+      Write-Host "Target subscription found: $($targetSub.Name) ($targetSubscriptionId)" -foregroundcolor green
+    } catch {
+      Write-Host "Subscription not found: $targetSubscriptionId (target subscription) - $($_.Exception.Message)" -foregroundcolor red
+      Show-AzVisibleSubscriptions
+      exit 3
+    }
+  }
+
+  # Premium SSD v2 / Ultra disks are zonal and can only be attached to a VM in the same zone.
+  # Cloned disks are created in the Proxy VM's zone, which can differ from the source disk's zone.
+  if ($targetSubscriptionId -ne $sourceSubscriptionId) {
+    $azCtx = Set-AzContext -Subscription $targetSubscriptionId -ErrorAction Stop
+  }
+  try {
+    $proxyVMInfo = Get-AzVM -ResourceGroupName $targetResourceGroup -Name $proxyVM -ErrorAction Stop
+  } catch {
+    Write-Error "Proxy VM '$proxyVM' not found in resource group '$targetResourceGroup': $($_.Exception.Message)"
+    exit 13
+  }
+  if ($targetSubscriptionId -ne $sourceSubscriptionId) {
+    $azCtx = Set-AzContext -Subscription $sourceSubscriptionId -ErrorAction Stop
+  }
+  $proxyZone = $null
+  if ($proxyVMInfo.Zones -and @($proxyVMInfo.Zones).Count -gt 0) {
+    $proxyZone = @($proxyVMInfo.Zones)[0]
+    Write-Host "Proxy VM '$proxyVM' is in availability zone: $proxyZone (cloned disks will be created in this zone)" -foregroundcolor green
+  } else {
+    Write-Host "WARNING: Proxy VM '$proxyVM' is not in an availability zone. Cloned disks will use the source disk's zone, which v2 / Ultra disks need to match." -foregroundcolor yellow
+  }
+
+  # Find the source disks: all data disks on the source VM whose name starts with sourceDiskPrefix.
+  # This runs before the Epic freeze so a missing VM or disk fails early.
+  if ($sourceDiskPrefix) {
+    try {
+      $sourceVMInfo = Get-AzVM -ResourceGroupName $sourceResourceGroup -Name $sourceVM -ErrorAction Stop
+    } catch {
+      Write-Error "Source VM '$sourceVM' not found in resource group '$sourceResourceGroup': $($_.Exception.Message)"
+      exit 4
+    }
+    $matchedDataDisks = @($sourceVMInfo.StorageProfile.DataDisks |
+      Where-Object { $_.Name.StartsWith($sourceDiskPrefix, [System.StringComparison]::OrdinalIgnoreCase) } |
+      Sort-Object Name)
+    if ($matchedDataDisks.Count -eq 0) {
+      Write-Error "No data disks on VM '$sourceVM' start with the prefix '$sourceDiskPrefix'. Data disks on the VM:"
+      $sourceVMInfo.StorageProfile.DataDisks | Sort-Object Lun | ForEach-Object { Write-Host "  LUN $($_.Lun): $($_.Name)" }
+      exit 4
+    }
+    $sourceDisks = @($matchedDataDisks | ForEach-Object { $_.Name })
+    Write-Host ""
+    Write-Host "Found $($sourceDisks.Count) data disk(s) on VM '$sourceVM' starting with '$sourceDiskPrefix':" -foregroundcolor green
+    foreach ($matchedDisk in $matchedDataDisks) {
+      Write-Host "  LUN $($matchedDisk.Lun): $($matchedDisk.Name)"
+    }
+  }
+
+  # Base name for each source disk, used to build snapshot and cloned disk names.
+  # With diskNameStripAfter set, the part of the disk name after the prefix is cut at the first
+  # occurrence of that string (e.g. '_' removes a trailing datestamp). The prefix itself is never cut.
+  $sourceDiskBase = @{}
+  foreach ($disk in $sourceDisks) {
+    $baseName = $disk
+    if ($sourceDiskPrefix -and $diskNameStripAfter) {
+      $remainder = $disk.Substring($sourceDiskPrefix.Length)
+      $stripIndex = $remainder.IndexOf($diskNameStripAfter, [System.StringComparison]::Ordinal)
+      if ($stripIndex -ge 0) {
+        $baseName = $disk.Substring(0, $sourceDiskPrefix.Length + $stripIndex)
+      }
+    }
+    $sourceDiskBase[$disk] = $baseName
+  }
+  $diskBaseNames = @($sourceDisks | ForEach-Object { $sourceDiskBase[$_] })
+
+  # Two disks must not end up with the same base name
+  $duplicateBases = @($diskBaseNames | Group-Object | Where-Object { $_.Count -gt 1 })
+  if ($duplicateBases.Count -gt 0) {
+    foreach ($dup in $duplicateBases) {
+      Write-Error "More than one source disk resolves to the base name '$($dup.Name)': $((($sourceDisks | Where-Object { $sourceDiskBase[$_] -eq $dup.Name })) -join ', ')"
+    }
+    exit 9
+  }
+
   # Name mappings and info caches used across steps
   $sourceDiskToTargetDisk = @{}
   $sourceDiskToSnapshot = @{}
   $sourceDiskInfo = @{}
   $sourceSnapshotInfo = @{}
   foreach ($disk in $sourceDisks) {
-    $sourceDiskToSnapshot.$disk = "${disk}-${sourceSnapshotSuffix}-${dateString}"
-    $sourceDiskToTargetDisk.$disk = "${disk}-${targetDiskSuffix}-${dateString}"
+    $sourceDiskToSnapshot.$disk = "$($sourceDiskBase[$disk])-${sourceSnapshotSuffix}-${dateString}"
+    $sourceDiskToTargetDisk.$disk = "$($sourceDiskBase[$disk])-${targetDiskSuffix}-${dateString}"
   }
   $diskCount = $sourceDisks.count
+
+  # Azure limits snapshot and Managed Disk names to 80 characters
+  $maxNameLength = 80
+  $nameLengthErrors = 0
+  foreach ($disk in $sourceDisks) {
+    $namesToCheck = @($sourceDiskToTargetDisk.$disk)
+    if (-not $useRestorePoints) {
+      $namesToCheck += $sourceDiskToSnapshot.$disk
+    }
+    foreach ($nameToCheck in $namesToCheck) {
+      if ($nameToCheck.Length -gt $maxNameLength) {
+        Write-Error "Generated name is $($nameToCheck.Length) characters (max $maxNameLength): $nameToCheck"
+        $nameLengthErrors++
+      }
+    }
+  }
+  if ($nameLengthErrors -gt 0) {
+    Write-Error "$nameLengthErrors generated name(s) exceed $maxNameLength characters. Shorten sourceSnapshotSuffix / targetDiskSuffix, or set diskNameStripAfter so less of the disk name is used."
+    exit 9
+  }
+
+  if (-not $useRestorePoints -and $sourceDisks.Count -ge 2) {
+    Write-Host ""
+    Write-Host "  RECOMMENDATION: $($sourceDisks.Count) source disks detected. Consider setting" -foregroundcolor yellow
+    Write-Host "  useRestorePoints = `$true in the config file for cross-disk write-order" -foregroundcolor yellow
+    Write-Host "  consistency via Azure VM Restore Points." -foregroundcolor yellow
+  }
   Write-Host ""
   Write-Host "Date: $date" -foregroundcolor green
   Write-Host "Source Subscription ID: $sourceSubscriptionId" -foregroundcolor green
@@ -610,18 +838,25 @@ if ($executeAzureCleanup) {
       $rpDeletedCount = 0
       $rpKeptCount = 0
       foreach ($rp in $rpList) {
-        if ($rp.name -match '(\d{4}-\d{2}-\d{2}_\d{4})') {
+        # Only touch restore points this script created: <restorePointNamePrefix>-<yyyy-MM-dd_HHmm>
+        if ($rp.name -match ('^' + [regex]::Escape($restorePointNamePrefix) + '-(\d{4}-\d{2}-\d{2}_\d{4})$')) {
           $rpDate = [datetime]::ParseExact($matches[1], 'yyyy-MM-dd_HHmm', $null)
           if ($rpDate -lt $rpCutoff) {
             Write-Host "  Deleting restore point: $($rp.name) (created: $rpDate)"
-            Remove-AzRestorePoint -ResourceGroupName $sourceResourceGroup `
-              -RestorePointCollectionName $restorePointCollectionName `
-              -Name $rp.name -ErrorAction Stop
-            $rpDeletedCount++
+            try {
+              Remove-AzRestorePoint -ResourceGroupName $sourceResourceGroup `
+                -RestorePointCollectionName $restorePointCollectionName `
+                -Name $rp.name -ErrorAction Stop
+              $rpDeletedCount++
+            } catch {
+              Write-Host "  WARNING: Failed to delete restore point $($rp.name) - $($_.Exception.Message)" -foregroundcolor red
+            }
           } else {
             Write-Host "  Keeping restore point: $($rp.name) (created: $rpDate)"
             $rpKeptCount++
           }
+        } else {
+          Write-Host "  Skipping restore point not created by this script: $($rp.name)" -foregroundcolor yellow
         }
       }
       Write-Host "Restore point cleanup summary: $rpDeletedCount deleted, $rpKeptCount kept" -foregroundcolor green
@@ -633,7 +868,7 @@ if ($executeAzureCleanup) {
     $azSnapshots = Get-AzSnapshot -ResourceGroup $sourceResourceGroup -ErrorAction Stop
     Remove-ExpiredAzureResources -ResourceGroup $sourceResourceGroup -Resources $azSnapshots `
       -NameSuffix $sourceSnapshotSuffix -CutoffDate $snapCutoff -RetentionDays $snapDaysToKeep `
-      -ResourceType 'snapshot' -SourceDisks $sourceDisks
+      -ResourceType 'snapshot' -BaseNames $diskBaseNames
   }
 
   # Clean up old cloned Managed Disks (always runs regardless of restore point mode)
@@ -646,7 +881,7 @@ if ($executeAzureCleanup) {
   $azDisks = Get-AzDisk -ResourceGroup $targetResourceGroup -ErrorAction Stop
   Remove-ExpiredAzureResources -ResourceGroup $targetResourceGroup -Resources $azDisks `
     -NameSuffix $targetDiskSuffix -CutoffDate $diskCutoff -RetentionDays $clonedDisksDaysToKeep `
-    -ResourceType 'disk' -SourceDisks $sourceDisks
+    -ResourceType 'disk' -BaseNames $diskBaseNames
 
   if ($sourceSubscriptionId -ne $targetSubscriptionId) {
     $azCtx = Set-AzContext -subscription $sourceSubscriptionId -ErrorAction Stop
@@ -705,7 +940,7 @@ if ($executeAzureSnapshot -and $useRestorePoints) {
     Write-Host "  Collection created successfully"
   }
 
-  $restorePointName = "rubrik-rp-${dateString}"
+  $restorePointName = "${restorePointNamePrefix}-${dateString}"
   Write-Host ""
   Write-Host "Creating ApplicationConsistent Restore Point: $restorePointName" -foregroundcolor green
   if ($excludeDiskIds.Count -gt 0) {
@@ -942,7 +1177,7 @@ if ($executeAzureSnapshot -and -not $useRestorePoints) {
 # Set $dateString at the top of the script to target a specific snapshot.
 if ( $executeManagedDiskClone -and ($executeAzureSnapshot -eq $false) ) {
   if ($useRestorePoints) {
-    $restorePointName = "rubrik-rp-${dateString}"
+    $restorePointName = "${restorePointNamePrefix}-${dateString}"
     Write-Host "Looking up existing restore point: $restorePointName" -foregroundcolor green
     $rpDetail = Get-AzRestorePoint -ResourceGroupName $sourceResourceGroup `
       -RestorePointCollectionName $restorePointCollectionName `
@@ -1017,6 +1252,8 @@ if ($executeManagedDiskClone) {
     Write-Host ""
     Write-Host "Building disk config for source disk: $disk" -foregroundcolor green
     Write-Host "  Target disk name: $targetDiskName"
+    # Clone into the Proxy VM's zone so the disk can be attached to it
+    $cloneZone = if ($proxyZone) { $proxyZone } else { $diskInfo.zones[0] }
     if ($useRestorePoints) {
       $drpName = $diskRestorePointMap[$disk].Split('/')[-1]
       Write-Host "  Source: disk restore point (CreateOption: Restore)"
@@ -1026,7 +1263,7 @@ if ($executeManagedDiskClone) {
         SourceResourceId  = $diskRestorePointMap[$disk]
         DiskSizeGB        = $diskInfo.DiskSizeGB
         SkuName           = $diskInfo.sku.name
-        Zone              = $diskInfo.zones[0]
+        Zone              = $cloneZone
         Location          = $diskInfo.location
         DiskIOPSReadWrite = $diskIOPSReadWrite
         DiskIOPSReadOnly  = $diskIOPSReadOnly
@@ -1042,7 +1279,7 @@ if ($executeManagedDiskClone) {
         SourceResourceId  = $snapshotInfo.Id
         DiskSizeGB        = $diskInfo.DiskSizeGB
         SkuName           = $diskInfo.sku.name
-        Zone              = $diskInfo.zones[0]
+        Zone              = $cloneZone
         Location          = $diskInfo.location
         DiskIOPSReadWrite = $diskIOPSReadWrite
         DiskIOPSReadOnly  = $diskIOPSReadOnly
@@ -1062,7 +1299,7 @@ if ($executeManagedDiskClone) {
         Write-Host "  Source disk has no tags" -foregroundcolor yellow
       }
     }
-    Write-Host "  SKU: $($diskInfo.sku.name), Size: $($diskInfo.DiskSizeGB)GB, Zone: $($diskInfo.zones[0]), Location: $($diskInfo.location)"
+    Write-Host "  SKU: $($diskInfo.sku.name), Size: $($diskInfo.DiskSizeGB)GB, Zone: $cloneZone (source disk zone: $($diskInfo.zones[0])), Location: $($diskInfo.location)"
     Write-Host "  IOPS R/W: $diskIOPSReadWrite, IOPS RO: $diskIOPSReadOnly, MBps R/W: $diskMBpsReadWrite, MBps RO: $diskMBpsReadOnly"
     $diskConfig = New-AzDiskConfig @diskConfigParameters -ErrorAction Stop
     # If MBps is out of range for the disk size, Azure returns the valid max in the error message.
@@ -1171,9 +1408,22 @@ if ($executeProxyDiskUnmountCommands) {
   Write-Host ""
   foreach ($mountPoint in $MOUNT_LIST) {
     $fullPath = "${MOUNT_BASE}${mountPoint}"
+    mountpoint -q $fullPath 2>$null
+    if ($LASTEXITCODE -ne 0) {
+      Write-Host "$fullPath is not mounted, skipping unmount" -foregroundcolor yellow
+      continue
+    }
     Write-Host "Unmounting $fullPath..."
-    umount $fullPath 2>$null
-    Write-Host "umount exit code: $LASTEXITCODE"
+    $umountOutput = umount $fullPath 2>&1
+    $umountExit = $LASTEXITCODE
+    Write-Host "umount exit code: $umountExit"
+    if ($umountExit -ne 0) {
+      Write-Host "umount output: $umountOutput" -foregroundcolor red
+      Write-Host "Processes using ${fullPath}:" -foregroundcolor red
+      fuser -vm $fullPath 2>&1
+      Write-Error "Failed to unmount $fullPath (exit code: $umountExit), exiting before disk detach..."
+      exit 41
+    }
   }
   Write-Host ""
   Write-Host "Mounts after unmount (df -h):"
@@ -1187,9 +1437,20 @@ if ($executeProxyDiskUnmountCommands) {
   vgs 2>$null
   Write-Host ""
   foreach ($vg_name in $VG_LIST) {
+    vgs $vg_name 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+      Write-Host "VG $vg_name not found on this host, skipping deactivation" -foregroundcolor yellow
+      continue
+    }
     Write-Host "Deactivating VG: $vg_name..."
-    vgchange -an $vg_name 2>$null
-    Write-Host "vgchange -an exit code: $LASTEXITCODE"
+    $vgchangeOutput = vgchange -an $vg_name 2>&1
+    $vgchangeExit = $LASTEXITCODE
+    Write-Host "vgchange -an exit code: $vgchangeExit"
+    if ($vgchangeExit -ne 0) {
+      Write-Host "vgchange output: $vgchangeOutput" -foregroundcolor red
+      Write-Error "Failed to deactivate VG $vg_name (exit code: $vgchangeExit), exiting before disk detach..."
+      exit 42
+    }
   }
 }
 
@@ -1201,16 +1462,16 @@ if ($executeAzureDiskDetach) {
   Write-Host "Detaching existing data disks from the Proxy VM" -foregroundcolor green
   Write-Host "  Proxy VM: $proxyVM (RG: $targetResourceGroup)"
 
-  # Find and detach any pre-existing Managed Disks whose names match the source disks
+  # Find and detach pre-existing cloned Managed Disks from earlier runs of this script.
+  # Only disks named exactly <base name>-<targetDiskSuffix>-<yyyy-MM-dd_HHmm> are matched.
   $vm = Get-AzVM -ResourceGroupName $targetResourceGroup -Name $proxyVM
   Write-Host "  Current data disks on VM: $($vm.StorageProfile.DataDisks.Count)"
-  # Build regex pattern from source disk names to find matching attached disks
-  $diskPattern = ($sourceDisks | ForEach-Object { [regex]::Escape($_) }) -join '|'
+  $diskPattern = '^(' + (($diskBaseNames | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')-' + [regex]::Escape($targetDiskSuffix) + '-\d{4}-\d{2}-\d{2}_\d{4}$'
   $disksToDetach = @($vm.StorageProfile.DataDisks |
     Where-Object { $_.Name -match $diskPattern } |
     ForEach-Object { $_.Name })
   if ($disksToDetach.Count -eq 0) {
-    Write-Host "  No matching disks found to detach (pattern: $($sourceDisks -join ', '))" -foregroundcolor yellow
+    Write-Host "  No matching disks found to detach (pattern: $diskPattern)" -foregroundcolor yellow
   } else {
     Write-Host "  Found $($disksToDetach.Count) disk(s) to detach: $($disksToDetach -join ', ')"
   }
