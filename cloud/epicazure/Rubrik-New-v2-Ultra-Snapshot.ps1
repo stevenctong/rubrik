@@ -35,6 +35,23 @@ Azure throttles restore point creation to 3 per VM per hour (HTTP 429).
 The script supports creating the snapshots from a Prod VM in one subscription
 and creating the clone of the disks to a Proxy VM in another subscription.
 
+Restore points across subscriptions and zones (restorePointTransfer):
+Azure can't restore a disk from a restore point into a different subscription, and a disk
+restore point is not assumed to restore into a different zone. With restorePointTransfer = 'auto'
+(default), when the source and target subscription or zone differ, the script:
+  1. Creates the ApplicationConsistent restore point (inside the Epic freeze window, as usual).
+  2. Restores each disk from its disk restore point into a staging resource group in the SOURCE
+     subscription, in the source disk's zone.
+  3. Waits for the restored disks to finish hydrating (an instant access snapshot can't be taken
+     of a Premium SSD v2 / Ultra disk that is still hydrating), then takes an incremental instant
+     access snapshot of each (ZRS where available, or snapshotStorageType).
+  4. Creates the Proxy VM's disks from those snapshots in the target subscription and zone.
+  5. A later run deletes the staging snapshots after snapDaysToKeep and the restored disks after
+     restoredDiskDaysToKeep, but never a restored disk whose snapshot is still copying.
+When the subscription and zone match, the disks are restored directly into the target (no staging).
+Premium SSD v2 and Ultra disks that have no zone (non-zonal) can't be attached to a non-zonal VM
+until a background copy of up to 24 hours finishes, so the script waits for it in that case.
+
 For v2 / Ultra disks, the performance config depends on disk size. The script has
 some error handling to check for a valid config and sets it to the max value
 if the disk config throws an error.
@@ -52,6 +69,8 @@ The script performs the following tasks:
 2. Azure - Create snapshots
    2a. (default) Create individual incremental snapshot per disk
    2b. (useRestorePoints) Create ApplicationConsistent VM Restore Point for cross-disk consistency
+   2c. (useRestorePoints, subscription or zone differs) After the thaw: restore the disks into the
+       staging resource group, wait for hydration, take instant access snapshots of them
 3. SSH to PROD VM - Thaw IRIS ODB
    ** ssh <user>@<iris_host> 'sudo <instathaw>'
 4. Azure - Wait for snapshot/restore point to be ready
@@ -100,8 +119,13 @@ EXIT CODES:
   11 Snapshot provisioning failed
   12 Timed out waiting for snapshots / disk restore points, or an existing one was not found
   13 Proxy VM not found
+  14 Staging resource group not found in the source subscription
   20 Too many retries creating a Managed Disk
-  21 Timed out waiting for a cloned Managed Disk background copy
+  22 Failed to restore a disk from a disk restore point into the staging resource group
+  23 Timed out waiting for the restored staging disks to hydrate
+  24 Failed to create an instant access snapshot of a restored disk
+  25 Timed out waiting for the instant access snapshots to reach InstantAccess state
+  21 Timed out waiting for a cloned Managed Disk background copy (limit: hydrationTimeoutMins)
   30 Unhandled error creating a Managed Disk
   40 Failed to detach disks from the Proxy VM
   41 Failed to unmount a file system on the Proxy VM (exits before the detach)
@@ -115,8 +139,23 @@ PRE-REQUISITES:
 1. IRIS PROD VM has the Proxy VM keys as 'authorized_keys' for SSH commands
 2. Mount points created on the Proxy VM - we will use dev-mapper to mount
 3. Proxy VM is built with option to "Support Premium SSDs" and also placed
-   in a specific Availability Zone that supports v2 / Ultra disks. Cloned disks
-   are created in the Proxy VM's zone, which can differ from the source VM's zone.
+   in a specific Availability Zone that supports v2 / Ultra disks.
+
+   RECOMMENDED when building the Proxy VM:
+   - Put it in the SAME SUBSCRIPTION and the SAME AVAILABILITY ZONE as the source VM
+     being backed up.
+   - At a minimum, put it in the same Availability Zone as the source VM.
+
+   Why:
+   - v2 / Ultra disks are zonal and can only be attached to a VM in the same zone.
+     Cloned disks are created in the Proxy VM's zone, so a different zone means the
+     disk has to be created across zones.
+   - Azure does not support restoring a disk from a restore point into a different
+     subscription ("Restore from a different subscription is not supported"). When the
+     subscription or zone differs, the script uses a staging resource group in the source
+     subscription and instant access snapshots instead (see restorePointTransfer). That path
+     restores and hydrates a full copy of the disks each run, so it is much slower and uses more
+     storage than a Proxy VM in the same subscription and zone, which restores directly.
 4. Azure authentication - the script runs from the Proxy VM using a
    Managed Identity (MI) with a Custom Role. Setup steps:
 
@@ -150,6 +189,21 @@ PRE-REQUISITES:
         "Microsoft.Compute/restorePointCollections/restorePoints/write",   // Contributor
         "Microsoft.Compute/restorePointCollections/restorePoints/delete",  // Contributor
         "Microsoft.Compute/restorePointCollections/restorePoints/diskRestorePoints/read"  // Contributor
+      ]
+
+      // Additional permissions when restore points go through the staging resource group
+      // (restorePointTransfer auto/snapshot with a different subscription or zone). The Managed
+      // Identity needs these on the staging resource group in the SOURCE subscription, and
+      // snapshots/read on that resource group so it can create disks from the snapshots in the
+      // target subscription (a role assignment in both subscriptions is needed):
+      "actions": [
+        "Microsoft.Compute/disks/read",
+        "Microsoft.Compute/disks/write",
+        "Microsoft.Compute/disks/delete",
+        "Microsoft.Compute/snapshots/read",
+        "Microsoft.Compute/snapshots/write",
+        "Microsoft.Compute/snapshots/delete",
+        "Microsoft.Resources/subscriptions/resourceGroups/read"
       ]
 
       Note: Virtual Machine Contributor does NOT include snapshot or restorePointCollection
@@ -232,6 +286,46 @@ if (-not (Test-Path variable:managedIdentityClientId)) {
   $managedIdentityClientId = ''
 }
 
+# How restore point data reaches the Proxy VM. See restorePointTransfer in the config file.
+#   auto     - restore directly into the target when the subscription and zone match, otherwise
+#              restore into a staging resource group, take instant access snapshots, and create
+#              the Proxy VM's disks from those snapshots
+#   direct   - always restore directly into the target (fails across subscriptions)
+#   snapshot - always use the staging resource group + instant access snapshot path
+if (-not (Test-Path variable:restorePointTransfer)) {
+  $restorePointTransfer = 'auto'
+}
+if (-not (Test-Path variable:stagingResourceGroup)) {
+  $stagingResourceGroup = ''
+}
+if (-not (Test-Path variable:restoredDiskSuffix)) {
+  $restoredDiskSuffix = 'rubrik-rst'
+}
+if (-not (Test-Path variable:restoredDiskDaysToKeep)) {
+  $restoredDiskDaysToKeep = 1
+}
+if (-not (Test-Path variable:snapshotStorageType)) {
+  $snapshotStorageType = ''
+}
+if (-not (Test-Path variable:hydrationTimeoutMins)) {
+  $hydrationTimeoutMins = 480
+}
+if (-not (Test-Path variable:waitForRestoredDiskHydration)) {
+  $waitForRestoredDiskHydration = $true
+}
+if (-not $stagingResourceGroup) {
+  $stagingResourceGroup = $sourceResourceGroup
+}
+if ($restorePointTransfer -notin @('auto', 'direct', 'snapshot')) {
+  Write-Error "restorePointTransfer must be 'auto', 'direct' or 'snapshot' (found '$restorePointTransfer')."
+  exit 4
+}
+if ($snapshotStorageType -and $snapshotStorageType -notin @('Standard_LRS', 'Standard_ZRS')) {
+  Write-Error "snapshotStorageType must be empty, 'Standard_LRS' or 'Standard_ZRS' (found '$snapshotStorageType')."
+  exit 4
+}
+$restoreViaSnapshot = $false
+
 # Source disk selection: either a disk name prefix (resolved against the source VM) or an explicit list
 if (-not (Test-Path variable:sourceVM)) {
   $sourceVM = ''
@@ -302,6 +396,11 @@ if ($useRestorePoints) {
   Write-Host "  Restore Point collection suffix: $restorePointCollectionSuffix"
   Write-Host "  Restore Point name prefix: $restorePointNamePrefix"
   Write-Host "  Restore Point days to keep: $restorePointDaysToKeep"
+  Write-Host "  Restore Point transfer: $restorePointTransfer"
+  if ($restorePointTransfer -ne 'direct') {
+    Write-Host "  Staging resource group (source subscription): $stagingResourceGroup"
+    Write-Host "  Snapshot storage type: $(if ($snapshotStorageType) { $snapshotStorageType } else { 'Azure default (ZRS where available)' })"
+  }
 }
 if ($sourceDiskPrefix) {
   Write-Host "  Source VM: $sourceVM"
@@ -420,6 +519,55 @@ function Remove-ExpiredAzureResources {
     }
   }
   Write-Host "${ResourceType} cleanup summary: $deletedCount deleted, $keptCount kept" -foregroundcolor green
+}
+
+# Deletes the restored staging disks older than a cutoff date from the staging resource group.
+# Only touches disks named exactly <base name>-<restoredDiskSuffix>-<yyyy-MM-dd_HHmm>.
+# An instant access snapshot depends on its source disk until the snapshot's background copy
+# completes, so a restored disk is kept until the matching snapshot reports CompletionPercent 100.
+function Remove-ExpiredRestoredDisks {
+  param (
+    [string]$ResourceGroup,
+    [array]$Resources,
+    [string]$DiskSuffix,
+    [string]$SnapshotSuffix,
+    [datetime]$CutoffDate,
+    [array]$BaseNames
+  )
+  $deletedCount = 0
+  $keptCount = 0
+  foreach ($baseName in $BaseNames) {
+    $namePattern = '^' + [regex]::Escape($baseName) + '-' + [regex]::Escape($DiskSuffix) + '-(\d{4}-\d{2}-\d{2}_\d{4})$'
+    foreach ($resource in $Resources) {
+      if ($resource.Name -match $namePattern) {
+        $dateKey = $matches[1]
+        $dateStamp, $time = $dateKey -split '_'
+        $time = $time.Insert(2, ':')
+        $resourceDate = [datetime]::ParseExact("$dateStamp $time", 'yyyy-MM-dd HH:mm', $null)
+        if ($resourceDate -ge $CutoffDate) {
+          Write-Host "    Keeping: $($resource.Name)"
+          $keptCount++
+          continue
+        }
+        $snapshotName = "${baseName}-${SnapshotSuffix}-${dateKey}"
+        $snapshot = Get-AzSnapshot -ResourceGroupName $ResourceGroup -SnapshotName $snapshotName -ErrorAction SilentlyContinue
+        if ($snapshot -and $snapshot.CompletionPercent -lt 100) {
+          Write-Host "    Keeping: $($resource.Name) - snapshot $snapshotName is still copying ($($snapshot.CompletionPercent)%)" -foregroundcolor yellow
+          $keptCount++
+          continue
+        }
+        Write-Host "    Deleting: $($resource.Name)"
+        try {
+          $result = Remove-AzDisk -ResourceGroupName $ResourceGroup -DiskName $resource.Name -Force -ErrorAction Stop
+          Write-Host "    Deletion result: $($result.Status)"
+          $deletedCount++
+        } catch {
+          Write-Host "    WARNING: Failed to delete $($resource.Name) - $($_.Exception.Message)" -foregroundcolor red
+        }
+      }
+    }
+  }
+  Write-Host "restored disk cleanup summary: $deletedCount deleted, $keptCount kept" -foregroundcolor green
 }
 
 # Sends the IRIS ODB thaw command via SSH if Epic commands are enabled
@@ -647,11 +795,13 @@ if ($executeConnectToAzure) {
   # Name mappings and info caches used across steps
   $sourceDiskToTargetDisk = @{}
   $sourceDiskToSnapshot = @{}
+  $sourceDiskToRestored = @{}
   $sourceDiskInfo = @{}
   $sourceSnapshotInfo = @{}
   foreach ($disk in $sourceDisks) {
     $sourceDiskToSnapshot.$disk = "$($sourceDiskBase[$disk])-${sourceSnapshotSuffix}-${dateString}"
     $sourceDiskToTargetDisk.$disk = "$($sourceDiskBase[$disk])-${targetDiskSuffix}-${dateString}"
+    $sourceDiskToRestored.$disk = "$($sourceDiskBase[$disk])-${restoredDiskSuffix}-${dateString}"
   }
   $diskCount = $sourceDisks.count
 
@@ -706,6 +856,7 @@ if ($executeConnectToAzure) {
     $sourceVMId = $null
     foreach ($disk in $sourceDisks) {
       $diskInfo = Get-AzDisk -DiskName $disk -ResourceGroupName $sourceResourceGroup -ErrorAction Stop
+      $sourceDiskInfo[$disk] = $diskInfo
       if (-not $diskInfo.ManagedBy) {
         Write-Error "Source disk '$disk' is not attached to any VM (ManagedBy is empty). All source disks must be attached to the same VM for Restore Points."
         exit 5
@@ -716,6 +867,50 @@ if ($executeConnectToAzure) {
         Write-Error "Source disks belong to different VMs. Disk '$disk' is attached to '$($diskInfo.ManagedBy)' but expected '$sourceVMId'. All source disks must belong to the same VM."
         exit 5
       }
+    }
+
+    # Decide how the restored data reaches the Proxy VM.
+    # Azure can't restore a disk from a disk restore point into a different subscription, and a disk
+    # restore point can't be assumed to restore into a different zone. When either differs, the disks
+    # are restored into a staging resource group in the source subscription, snapshotted (instant
+    # access), and the Proxy VM's disks are created from those snapshots.
+    $subscriptionsDiffer = ($sourceSubscriptionId -ne $targetSubscriptionId)
+    $zonesDiffer = $false
+    if ($proxyZone) {
+      foreach ($disk in $sourceDisks) {
+        $zoneOfDisk = $sourceDiskInfo[$disk].Zones
+        if ($zoneOfDisk -and @($zoneOfDisk).Count -gt 0 -and @($zoneOfDisk)[0] -ne $proxyZone) {
+          $zonesDiffer = $true
+        }
+      }
+    }
+    switch ($restorePointTransfer) {
+      'snapshot' { $restoreViaSnapshot = $true }
+      'direct'   { $restoreViaSnapshot = $false }
+      default    { $restoreViaSnapshot = ($subscriptionsDiffer -or $zonesDiffer) }
+    }
+    Write-Host ""
+    Write-Host "Restore point transfer: $restorePointTransfer (subscriptions differ: $subscriptionsDiffer, zones differ: $zonesDiffer)" -foregroundcolor green
+    if ($restoreViaSnapshot) {
+      Write-Host "  Restored disks go to staging resource group '$stagingResourceGroup' in the source subscription," -foregroundcolor green
+      Write-Host "  then instant access snapshots are used to create the Proxy VM's disks." -foregroundcolor green
+      # Fail early if the staging resource group is missing
+      $rgResponse = Invoke-AzRestMethod -Path "/subscriptions/$sourceSubscriptionId/resourcegroups/${stagingResourceGroup}?api-version=2021-04-01" -Method GET
+      if ($rgResponse.StatusCode -ne 200) {
+        Write-Error "Staging resource group '$stagingResourceGroup' was not found or is not readable in the source subscription (HTTP $($rgResponse.StatusCode))."
+        exit 14
+      }
+      # Generated names for the restored disks must fit in the Azure 80 character limit
+      foreach ($disk in $sourceDisks) {
+        $restoredName = "$($sourceDiskBase[$disk])-${restoredDiskSuffix}-${dateString}"
+        if ($restoredName.Length -gt $maxNameLength) {
+          Write-Error "Generated restored disk name is $($restoredName.Length) characters (max $maxNameLength): $restoredName. Shorten restoredDiskSuffix."
+          exit 9
+        }
+      }
+    } elseif ($subscriptionsDiffer) {
+      Write-Host "  WARNING: restorePointTransfer is 'direct' but the subscriptions differ. Azure does not support" -foregroundcolor yellow
+      Write-Host "  restoring a disk from a restore point into a different subscription, so the clone step will fail." -foregroundcolor yellow
     }
 
     $sourceVMName = ($sourceVMId -split '/')[-1]
@@ -860,6 +1055,23 @@ if ($executeAzureCleanup) {
         }
       }
       Write-Host "Restore point cleanup summary: $rpDeletedCount deleted, $rpKeptCount kept" -foregroundcolor green
+    }
+
+    # Clean up the staging snapshots and restored disks from the restore + instant access snapshot path
+    if ($restoreViaSnapshot) {
+      $snapCutoff = $date.AddDays(-$snapDaysToKeep)
+      Write-Host "Looking for and cleaning up staging snapshots older than: $snapCutoff" -foregroundcolor green
+      $azSnapshots = Get-AzSnapshot -ResourceGroup $stagingResourceGroup -ErrorAction Stop
+      Remove-ExpiredAzureResources -ResourceGroup $stagingResourceGroup -Resources $azSnapshots `
+        -NameSuffix $sourceSnapshotSuffix -CutoffDate $snapCutoff -RetentionDays $snapDaysToKeep `
+        -ResourceType 'snapshot' -BaseNames $diskBaseNames
+
+      $restoredCutoff = $date.AddDays(-$restoredDiskDaysToKeep)
+      Write-Host "Looking for and cleaning up restored staging disks older than: $restoredCutoff" -foregroundcolor green
+      $azRestoredDisks = Get-AzDisk -ResourceGroup $stagingResourceGroup -ErrorAction Stop
+      Remove-ExpiredRestoredDisks -ResourceGroup $stagingResourceGroup -Resources $azRestoredDisks `
+        -DiskSuffix $restoredDiskSuffix -SnapshotSuffix $sourceSnapshotSuffix -CutoffDate $restoredCutoff `
+        -BaseNames $diskBaseNames
     }
   } else {
     # Clean up old individual snapshots (only when not using restore points)
@@ -1053,6 +1265,170 @@ if ($executeAzureSnapshot -and $useRestorePoints) {
   Write-Host "Restore point creation completed in ${stepElapsed}s" -foregroundcolor green
 } # if ($executeAzureSnapshot -and $useRestorePoints)
 
+if ($executeAzureSnapshot -and $useRestorePoints -and $restoreViaSnapshot) {
+  #### Restore the disks into the staging resource group, then take instant access snapshots ####
+  # The Epic thaw already happened right after the restore point was created, so none of this is
+  # inside the freeze window.
+  # Azure can't restore a disk from a restore point into another subscription, so the disks are
+  # restored in the source subscription. An instant access snapshot of each restored disk can then be
+  # used to create the Proxy VM's disk in any subscription (same tenant and region) and zone.
+  # https://learn.microsoft.com/en-us/azure/virtual-machines/disks-instant-access-snapshots
+  $stepStart = Get-Date
+  $currentTime = Get-Date -format "yyyy-MM-dd HH:mm"
+  $emailBody += "${currentTime}: Restoring disks from the restore point into staging resource group $stagingResourceGroup `n"
+  Write-Host ""
+  Write-Host "Restoring $diskCount disk(s) from disk restore points into staging resource group '$stagingResourceGroup'..." -foregroundcolor green
+
+  foreach ($disk in $sourceDisks) {
+    $diskInfo = $sourceDiskInfo[$disk]
+    $restoredName = $sourceDiskToRestored[$disk]
+    $restoredZone = if ($diskInfo.Zones -and @($diskInfo.Zones).Count -gt 0) { @($diskInfo.Zones)[0] } else { $null }
+    Write-Host ""
+    Write-Host "Restoring source disk: $disk" -foregroundcolor green
+    Write-Host "  Restored disk name: $restoredName"
+    Write-Host "  Disk restore point: $($diskRestorePointMap[$disk].Split('/')[-1])"
+    $restoreParams = @{
+      CreateOption     = "Restore"
+      SourceResourceId = $diskRestorePointMap[$disk]
+      DiskSizeGB       = $diskInfo.DiskSizeGB
+      SkuName          = $diskInfo.sku.name
+      Location         = $diskInfo.location
+    }
+    # Restore into the source disk's own zone, the same zone as the source VM
+    if ($restoredZone) {
+      $restoreParams.Zone = $restoredZone
+    }
+    # Use the source disk's own performance settings, which are valid for its size
+    if ($diskInfo.DiskIOPSReadWrite) { $restoreParams.DiskIOPSReadWrite = $diskInfo.DiskIOPSReadWrite }
+    if ($diskInfo.DiskMBpsReadWrite) { $restoreParams.DiskMBpsReadWrite = $diskInfo.DiskMBpsReadWrite }
+    if ($copyTagsFromSource -and $diskInfo.Tags -and $diskInfo.Tags.Count -gt 0) {
+      $restoreParams.Tag = $diskInfo.Tags
+    }
+    $restoreDiskConfig = New-AzDiskConfig @restoreParams -ErrorAction Stop
+    try {
+      $result = New-AzDisk -Disk $restoreDiskConfig -ResourceGroupName $stagingResourceGroup -DiskName $restoredName -ErrorAction Stop
+    } catch {
+      Write-Error "Failed to restore disk $restoredName from the disk restore point - $($_.Exception.Message)"
+      exit 22
+    }
+    Write-Host "  Restored disk created (ProvisioningState: $($result.ProvisioningState), zone: $(if ($restoredZone) { $restoredZone } else { 'none' }))" -foregroundcolor green
+  }
+
+  # Azure does not allow an instant access snapshot of a Premium SSD v2 / Ultra disk that is still
+  # hydrating (CompletionPercent below 100), so wait for the restored disks to finish.
+  if ($waitForRestoredDiskHydration) {
+    $hydrationPollSecs = $statusCheckSecs
+    $hydrationMaxIterations = [math]::Ceiling(($hydrationTimeoutMins * 60) / $hydrationPollSecs)
+    Write-Host ""
+    Write-Host "Waiting for $diskCount restored disk(s) to finish hydrating (polling every ${hydrationPollSecs}s, timeout ${hydrationTimeoutMins} minutes)..." -foregroundcolor green
+    Write-Host "  An instant access snapshot can't be taken of a disk that is still hydrating"
+    $restoredComplete = @{}
+    $hydrationIteration = 0
+    $hydrationStart = Get-Date
+    while ($restoredComplete.Count -lt $diskCount) {
+      if ($hydrationIteration -ge $hydrationMaxIterations) {
+        Write-Error "Restored disks did not finish hydrating within $hydrationTimeoutMins minutes, exiting..."
+        exit 23
+      }
+      $hydrationIteration++
+      $currentTime = Get-Date -format "yyyy-MM-dd HH:mm:ss"
+      $elapsed = [math]::Round(((Get-Date) - $hydrationStart).TotalSeconds)
+      $pendingRestored = @()
+      foreach ($disk in $sourceDisks) {
+        if ($restoredComplete.ContainsKey($disk)) { continue }
+        $restoredDisk = Get-AzDisk -DiskName $sourceDiskToRestored[$disk] -ResourceGroupName $stagingResourceGroup -ErrorAction Stop
+        if ($null -eq $restoredDisk.CompletionPercent -or $restoredDisk.CompletionPercent -ge 100) {
+          Write-Host "${currentTime}: Restored disk hydrated: $($restoredDisk.Name) (100%)" -foregroundcolor green
+          $restoredComplete[$disk] = $true
+        } else {
+          $pendingRestored += @{ Name = $restoredDisk.Name; Pct = $restoredDisk.CompletionPercent }
+        }
+      }
+      if ($restoredComplete.Count -lt $diskCount) {
+        Write-Host "${currentTime}: Waiting for restored disks to hydrate (${elapsed}s elapsed, next poll in ${hydrationPollSecs}s)..."
+        foreach ($pd in $pendingRestored) {
+          Write-Host "  $($pd.Name): $($pd.Pct)% complete"
+        }
+        Start-Sleep $hydrationPollSecs
+      }
+    }
+    $hydrationElapsed = [math]::Round(((Get-Date) - $hydrationStart).TotalSeconds)
+    Write-Host "All $diskCount restored disk(s) finished hydrating (${hydrationElapsed}s)" -foregroundcolor green
+  }
+
+  $emailBody += "$(Get-Date -format 'yyyy-MM-dd HH:mm'): Creating instant access snapshots of the restored disks `n"
+  Write-Host ""
+  Write-Host "Creating instant access snapshots of the restored disks (duration $instantAccessDurationMins minutes)..." -foregroundcolor green
+  foreach ($disk in $sourceDisks) {
+    $restoredName = $sourceDiskToRestored[$disk]
+    $snapshotName = $sourceDiskToSnapshot[$disk]
+    $restoredDisk = Get-AzDisk -DiskName $restoredName -ResourceGroupName $stagingResourceGroup -ErrorAction Stop
+    Write-Host ""
+    Write-Host "Creating instant access snapshot of: $restoredName" -foregroundcolor green
+    Write-Host "  Snapshot name: $snapshotName"
+    $snapshotConfigParams = @{
+      SourceUri                    = $restoredDisk.Id
+      Location                     = $restoredDisk.Location
+      CreateOption                 = "Copy"
+      Incremental                  = $true
+      InstantAccessDurationMinutes = $instantAccessDurationMins
+    }
+    # Without snapshotStorageType Azure uses ZRS for incremental snapshots where the region supports it
+    if ($snapshotStorageType) {
+      $snapshotConfigParams.SkuName = $snapshotStorageType
+      Write-Host "  Snapshot storage type: $snapshotStorageType"
+    }
+    $sourceTags = $sourceDiskInfo[$disk].Tags
+    if ($copyTagsFromSource -and $sourceTags -and $sourceTags.Count -gt 0) {
+      $snapshotConfigParams.Tag = $sourceTags
+    }
+    $snapshotConfig = New-AzSnapshotConfig @snapshotConfigParams -ErrorAction Stop
+    try {
+      $result = New-AzSnapshot -ResourceGroupName $stagingResourceGroup -SnapshotName $snapshotName -Snapshot $snapshotConfig -ErrorAction Stop
+    } catch {
+      Write-Error "Failed to create snapshot $snapshotName - $($_.Exception.Message)"
+      exit 24
+    }
+    if ($result.ProvisioningState -notmatch 'Succeeded') {
+      Write-Error "Snapshot failed for $snapshotName - ProvisioningState: $($result.ProvisioningState)"
+      exit 24
+    }
+    Write-Host "  Snapshot created (ProvisioningState: $($result.ProvisioningState))" -foregroundcolor green
+  }
+
+  Write-Host ""
+  Write-Host "Waiting for $diskCount snapshot(s) to reach InstantAccess state (polling every 10s)..." -foregroundcolor green
+  $instantSnapComplete = @{}
+  $instantIteration = 0
+  while ($instantSnapComplete.Count -lt $diskCount) {
+    if ($instantIteration -ge 60) {
+      Write-Error "Snapshots did not reach InstantAccess state within 10 minutes, exiting..."
+      exit 25
+    }
+    $instantIteration++
+    $currentTime = Get-Date -format "yyyy-MM-dd HH:mm:ss"
+    foreach ($disk in $sourceDisks) {
+      if ($instantSnapComplete.ContainsKey($disk)) { continue }
+      $snapshotName = $sourceDiskToSnapshot[$disk]
+      $snapshotInfo = Get-AzSnapshot -ResourceGroupName $stagingResourceGroup -SnapshotName $snapshotName -ErrorAction Stop
+      $sourceSnapshotInfo[$snapshotName] = $snapshotInfo
+      $accessState = $snapshotInfo.SnapshotAccessState
+      if ($accessState -in @('InstantAccess', 'AvailableWithInstantAccess', 'Available')) {
+        Write-Host "${currentTime}: Snapshot: $snapshotName, state: $accessState" -foregroundcolor green
+        $instantSnapComplete[$disk] = $true
+      } else {
+        Write-Host "${currentTime}: Snapshot: $snapshotName, state: $accessState, waiting another 10s..."
+      }
+    }
+    if ($instantSnapComplete.Count -lt $diskCount) {
+      Start-Sleep 10
+    }
+  }
+  $stepElapsed = [math]::Round(((Get-Date) - $stepStart).TotalSeconds)
+  Write-Host "Restored disks snapshotted (instant access) in ${stepElapsed}s" -foregroundcolor green
+  Write-Host "  The restored disks must stay until their snapshots finish the background copy; cleanup keeps them until then." -foregroundcolor yellow
+} # if ($executeAzureSnapshot -and $useRestorePoints -and $restoreViaSnapshot)
+
 if ($executeAzureSnapshot -and -not $useRestorePoints) {
   #### Create individual snapshot of each source disk ####
   $stepStart = Get-Date
@@ -1176,7 +1552,7 @@ if ($executeAzureSnapshot -and -not $useRestorePoints) {
 # When snapshot step is skipped, look up existing disk and snapshot/restore point info.
 # Set $dateString at the top of the script to target a specific snapshot.
 if ( $executeManagedDiskClone -and ($executeAzureSnapshot -eq $false) ) {
-  if ($useRestorePoints) {
+  if ($useRestorePoints -and -not $restoreViaSnapshot) {
     $restorePointName = "${restorePointNamePrefix}-${dateString}"
     Write-Host "Looking up existing restore point: $restorePointName" -foregroundcolor green
     $rpDetail = Get-AzRestorePoint -ResourceGroupName $sourceResourceGroup `
@@ -1196,6 +1572,8 @@ if ( $executeManagedDiskClone -and ($executeAzureSnapshot -eq $false) ) {
       $sourceDiskInfo[$disk] = Get-AzDisk -DiskName $disk -ResourceGroupName $sourceResourceGroup -ErrorAction Stop
     }
   } else {
+    # The restore point + instant access snapshot path keeps its snapshots in the staging resource group
+    $snapshotLookupRG = if ($restoreViaSnapshot) { $stagingResourceGroup } else { $sourceResourceGroup }
     foreach ($snapshot in $sourceDiskToSnapshot.getEnumerator()) {
       $diskName = $snapshot.name
       $diskInfo = Get-AzDisk -DiskName $diskName -ResourceGroupName $sourceResourceGroup -ErrorAction Stop
@@ -1205,9 +1583,9 @@ if ( $executeManagedDiskClone -and ($executeAzureSnapshot -eq $false) ) {
       }
       $sourceDiskInfo.$diskName = $diskInfo
       $snapshotName = $snapshot.value
-      $snapshotInfo = Get-AzSnapshot -ResourceGroupName $sourceResourceGroup -SnapshotName $snapshotName -ErrorAction Stop
+      $snapshotInfo = Get-AzSnapshot -ResourceGroupName $snapshotLookupRG -SnapshotName $snapshotName -ErrorAction Stop
       if (-not $snapshotInfo) {
-        Write-Error "Snapshot not found: $snapshotName in RG $sourceResourceGroup (is dateString correct?)"
+        Write-Error "Snapshot not found: $snapshotName in RG $snapshotLookupRG (is dateString correct?)"
         exit 12
       }
       $sourceSnapshotInfo.$snapshotName = $snapshotInfo
@@ -1232,15 +1610,19 @@ if ($executeConnectToAzure) {
 if ($executeManagedDiskClone) {
   $stepStart = Get-Date
   $currentTime = Get-Date -format "yyyy-MM-dd HH:mm"
-  if ($useRestorePoints) {
+  # Disks are created from instant access snapshots with standard snapshot mode + instant access, or
+  # when restore points are copied through instant access snapshots (restoreViaSnapshot)
+  $instantClone = (($useInstantSnapshots -and -not $useRestorePoints) -or $restoreViaSnapshot)
+  $anyNonZonalClone = $false
+  if ($useRestorePoints -and -not $restoreViaSnapshot) {
     $emailBody += "${currentTime}: Creating cloned Managed Disks from disk restore points `n"
     Write-Host ""
     Write-Host "Creating Managed Disks from disk restore points (CreateOption: Restore)..." -foregroundcolor green
   } else {
-    $snapshotMode = if ($useInstantSnapshots) { "instant access" } else { "standard" }
+    $snapshotMode = if ($instantClone) { "instant access" } else { "standard" }
     $emailBody += "${currentTime}: Creating cloned Managed Disks from snapshots ($snapshotMode) `n"
     Write-Host ""
-    if ($useInstantSnapshots) {
+    if ($instantClone) {
       Write-Host "Creating Managed Disks from instant access snapshots (disks are usable immediately after creation)..." -foregroundcolor green
     } else {
       Write-Host "Creating Managed Disks from incremental snapshots (background copy required before use)..." -foregroundcolor green
@@ -1252,9 +1634,14 @@ if ($executeManagedDiskClone) {
     Write-Host ""
     Write-Host "Building disk config for source disk: $disk" -foregroundcolor green
     Write-Host "  Target disk name: $targetDiskName"
-    # Clone into the Proxy VM's zone so the disk can be attached to it
-    $cloneZone = if ($proxyZone) { $proxyZone } else { $diskInfo.zones[0] }
-    if ($useRestorePoints) {
+    # Clone into the Proxy VM's zone so the disk can be attached to it.
+    # Disks and VMs that are not zonal have no zone, so the zone can be empty.
+    $sourceDiskZone = if ($diskInfo.Zones -and @($diskInfo.Zones).Count -gt 0) { @($diskInfo.Zones)[0] } else { $null }
+    $cloneZone = if ($proxyZone) { $proxyZone } else { $sourceDiskZone }
+    if (-not $cloneZone) {
+      $anyNonZonalClone = $true
+    }
+    if ($useRestorePoints -and -not $restoreViaSnapshot) {
       $drpName = $diskRestorePointMap[$disk].Split('/')[-1]
       Write-Host "  Source: disk restore point (CreateOption: Restore)"
       Write-Host "  Disk restore point: $drpName"
@@ -1263,7 +1650,6 @@ if ($executeManagedDiskClone) {
         SourceResourceId  = $diskRestorePointMap[$disk]
         DiskSizeGB        = $diskInfo.DiskSizeGB
         SkuName           = $diskInfo.sku.name
-        Zone              = $cloneZone
         Location          = $diskInfo.location
         DiskIOPSReadWrite = $diskIOPSReadWrite
         DiskIOPSReadOnly  = $diskIOPSReadOnly
@@ -1279,13 +1665,16 @@ if ($executeManagedDiskClone) {
         SourceResourceId  = $snapshotInfo.Id
         DiskSizeGB        = $diskInfo.DiskSizeGB
         SkuName           = $diskInfo.sku.name
-        Zone              = $cloneZone
         Location          = $diskInfo.location
         DiskIOPSReadWrite = $diskIOPSReadWrite
         DiskIOPSReadOnly  = $diskIOPSReadOnly
         DiskMBpsReadWrite = $diskMBpsReadWrite
         DiskMBpsReadOnly  = $diskMBpsReadOnly
       }
+    }
+    # Only set a zone when there is one (a non-zonal disk and proxy have none)
+    if ($cloneZone) {
+      $diskConfigParameters.Zone = $cloneZone
     }
     if ($copyTagsFromSource) {
       if ($diskInfo.Tags -and $diskInfo.Tags.Count -gt 0) {
@@ -1299,7 +1688,9 @@ if ($executeManagedDiskClone) {
         Write-Host "  Source disk has no tags" -foregroundcolor yellow
       }
     }
-    Write-Host "  SKU: $($diskInfo.sku.name), Size: $($diskInfo.DiskSizeGB)GB, Zone: $cloneZone (source disk zone: $($diskInfo.zones[0])), Location: $($diskInfo.location)"
+    $cloneZoneLabel = if ($cloneZone) { $cloneZone } else { 'none' }
+    $sourceDiskZoneLabel = if ($sourceDiskZone) { $sourceDiskZone } else { 'none' }
+    Write-Host "  SKU: $($diskInfo.sku.name), Size: $($diskInfo.DiskSizeGB)GB, Zone: $cloneZoneLabel (source disk zone: $sourceDiskZoneLabel), Location: $($diskInfo.location)"
     Write-Host "  IOPS R/W: $diskIOPSReadWrite, IOPS RO: $diskIOPSReadOnly, MBps R/W: $diskMBpsReadWrite, MBps RO: $diskMBpsReadOnly"
     $diskConfig = New-AzDiskConfig @diskConfigParameters -ErrorAction Stop
     # If MBps is out of range for the disk size, Azure returns the valid max in the error message.
@@ -1336,7 +1727,7 @@ if ($executeManagedDiskClone) {
     Write-Host "Managed Disk created (ProvisioningState: $($result.ProvisioningState))" -foregroundcolor green
   } # foreach source disk
 
-  if ($useInstantSnapshots -and -not $useRestorePoints) {
+  if ($instantClone -and -not $anyNonZonalClone) {
     # With instant access snapshots, the disk is backed by the instant access snapshot data.
     # Reads to any region are served directly from the snapshot, so the disk is usable
     # immediately after ProvisioningState = Succeeded. No need to wait for background copy.
@@ -1346,15 +1737,20 @@ if ($executeManagedDiskClone) {
   } else {
     Write-Host ""
     $diskPollSecs = $statusCheckSecs
-    $sourceLabel = if ($useRestorePoints) { "disk restore points" } else { "incremental snapshots" }
+    $sourceLabel = if ($useRestorePoints -and -not $restoreViaSnapshot) { "disk restore points" } elseif ($instantClone) { "instant access snapshots (non-zonal disks)" } else { "incremental snapshots" }
     Write-Host "Waiting for $diskCount Managed Disk(s) to finish background copy (polling every ${diskPollSecs}s)..." -foregroundcolor green
     Write-Host "  Managed Disks created from $sourceLabel require the background copy to complete before the disk can be attached"
+    if ($instantClone) {
+      # Premium SSD v2 disks without a zone are aligned to the VM's zone by a background copy that can
+      # take up to 24 hours, and can't be attached to a non-zonal VM until it finishes.
+      Write-Host "  A non-zonal disk created from a snapshot can't be attached to a non-zonal VM until the copy finishes (up to 24 hours)" -foregroundcolor yellow
+    }
     Write-Host ""
 
     # Poll until all cloned disks finish background copy (standard snapshots and restore points)
     $diskComplete = @{}
     $pollIteration = 0
-    $maxPollIterations = 120
+    $maxPollIterations = [math]::Ceiling(($hydrationTimeoutMins * 60) / $diskPollSecs)
     $diskCopyStartTime = Get-Date
 
     while ($diskComplete.count -lt $diskCount) {
@@ -1683,7 +2079,7 @@ Write-Host "Script completed successfully in $elapsedMins minutes" -foregroundco
 Stop-Transcript
 
 # Build email body with summary header and full transcript
-$snapshotModeLabel = if ($useRestorePoints) { "Restore Points (ApplicationConsistent)" } elseif ($useInstantSnapshots) { "Instant Access" } else { "Standard" }
+$snapshotModeLabel = if ($useRestorePoints -and $restoreViaSnapshot) { "Restore Points (ApplicationConsistent) via instant access snapshots" } elseif ($useRestorePoints) { "Restore Points (ApplicationConsistent)" } elseif ($useInstantSnapshots) { "Instant Access" } else { "Standard" }
 $emailBody += "Completed in $elapsedMins minutes | Snapshot mode: $snapshotModeLabel | Disks: $($sourceDisks.count) `n`n"
 $emailBody += Get-Content -Path $logPath -Raw
 $emailBodyHtml = "<pre>$emailBody</pre>"

@@ -47,6 +47,31 @@
     # Cleanup only deletes restore points matching this exact name pattern.
     restorePointNamePrefix = 'rubrik-rp'
 
+    # How restore point data gets to the Proxy VM:
+    #   'auto'     - restore directly into the target when the subscription AND zone match the source,
+    #                otherwise use the staging path below (default)
+    #   'direct'   - always restore directly into the target (Azure fails this across subscriptions)
+    #   'snapshot' - always use the staging path: restore the disks into stagingResourceGroup, take
+    #                instant access snapshots of them, and create the Proxy VM's disks from the snapshots
+    restorePointTransfer = 'auto'
+
+    # Staging path settings (only used when the staging path is in use)
+    # Resource group in the SOURCE subscription for the restored disks and their snapshots.
+    # Empty = sourceResourceGroup. A dedicated resource group is recommended so nothing is created
+    # in the source VM's resource group. The Managed Identity needs disk and snapshot write/delete there.
+    stagingResourceGroup = ''
+    # Restored disks are named: <disk>-<restoredDiskSuffix>-<dateString>
+    restoredDiskSuffix = 'rubrik-rst'
+    # Days to keep the restored staging disks. A disk is only deleted once its snapshot has finished copying.
+    restoredDiskDaysToKeep = 1
+    # Snapshot storage type: 'Standard_ZRS', 'Standard_LRS' or '' for the Azure default
+    # (incremental snapshots use ZRS automatically where the region supports it)
+    snapshotStorageType = ''
+    # An instant access snapshot can't be taken of a Premium SSD v2 / Ultra disk that is still hydrating,
+    # so wait for the restored disks to reach 100% first. Also the timeout for disk hydration waits.
+    waitForRestoredDiskHydration = $true
+    hydrationTimeoutMins = 480
+
     # Base directory where all mount points live under
     MOUNT_BASE = '/epic'
 
@@ -126,10 +151,15 @@
     # Requires the Azure VM Agent running in the guest OS.
     # Azure throttle limit: max 3 restore points per VM per hour (HTTP 429).
     #
-    # Instant Access for restore points (eliminates disk restore point replication wait)
-    # is in Preview and not yet available in all regions. Supported regions as of 7/26:
-    # West Central US, West US, North Central US, West US 2, South Central US.
+    # Notes from the Microsoft docs (checked 12/26):
+    # - Instant Access for restore points (restore disks without waiting for full hydration) is now
+    #   documented for all public regions, but needs API version 2025-04-01 or later and is not in the
+    #   portal. This script does not enable it on the restore point collection yet.
+    # - Multi-disk crash-consistent restore points for Premium SSD v2 are in preview and NOT available
+    #   in East US 2, so ApplicationConsistent mode is used.
+    # - Application consistent restore points have a documented minimum frequency of 3 hours.
     # See: https://learn.microsoft.com/en-us/azure/virtual-machines/virtual-machines-create-restore-points
+    # See: https://learn.microsoft.com/en-us/azure/virtual-machines/concepts-restore-points
 
     # Number of days to keep restore points (uses same cleanup pattern as snapshots)
     restorePointDaysToKeep = 7
