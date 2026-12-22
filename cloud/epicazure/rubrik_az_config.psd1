@@ -60,10 +60,10 @@
     # Empty = sourceResourceGroup. A dedicated resource group is recommended so nothing is created
     # in the source VM's resource group. The Managed Identity needs disk and snapshot write/delete there.
     stagingResourceGroup = ''
-    # Restored disks are named: <disk>-<restoredDiskSuffix>-<dateString>
+    # Restored disks are named: <base name>-<restoredDiskSuffix>-<dateString>
     restoredDiskSuffix = 'rubrik-rst'
-    # Days to keep the restored staging disks. A disk is only deleted once its snapshot has finished copying.
-    restoredDiskDaysToKeep = 1
+    # Restored staging disks from previous runs are deleted at the end of a successful run, but only
+    # once their snapshot has finished copying (an instant access snapshot depends on its source disk).
     # Snapshot storage type: 'Standard_ZRS', 'Standard_LRS' or '' for the Azure default
     # (incremental snapshots use ZRS automatically where the region supports it)
     snapshotStorageType = ''
@@ -79,8 +79,8 @@
 
     # Number of days to keep snapshots
     snapDaysToKeep = 7
-    # Number of days to keep cloned Managed Disks
-    clonedDisksDaysToKeep = 7
+    # Managed Disks are not kept by age. At the end of a successful run, the Proxy VM's cloned disks
+    # and the restored staging disks from previous runs are deleted, and only this run's disks are kept.
 
     ### Azure ###
 
@@ -99,10 +99,12 @@
     # Azure VM resource name of the Proxy VM
     proxyVM = 'iris-proxy-vm'
 
-    # Snapshots will be named: <disk>-<sourceSnapshotSuffix>-<dateString>
+    # Snapshots will be named: <base name>-<sourceSnapshotSuffix>-<dateString>
+    # <base name> is the source disk name, or the name cut at diskNameStripAfter when sourceDiskPrefix is used.
     sourceSnapshotSuffix = 'rubrik-snap'
 
-    # Cloned disks will be named: <disk>-<targetDiskSuffix>-<dateString>
+    # Cloned disks will be named: <base name>-<targetDiskSuffix>-<dateString>
+    # Cleanup only touches disks and snapshots named exactly this way.
     targetDiskSuffix = 'rubrik-disk'
 
     ### IRIS ODB ###
@@ -174,6 +176,7 @@
     # Only applies when useRestorePoints is $false. It is ignored when restore points are used.
     useInstantSnapshots = $false
     # Duration in minutes the snapshot stays in InstantAccess state (60-300)
+    # Also used for the instant access snapshots on the restore point staging path.
     instantAccessDurationMins = 60
 
     ### Status Check ###
@@ -183,7 +186,7 @@
 
     ### Logging ###
 
-    # Directory for log files (created if it does not exist)
+    # Directory for log files and the run lock file (created if it does not exist)
     logDir = './logs'
     # Log filename prefix (irisName and date are appended automatically)
     logFilename = 'rubrik_azure_snap_script'

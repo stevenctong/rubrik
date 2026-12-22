@@ -22,6 +22,8 @@ the Epic freeze if a generated name exceeds the Azure 80 character limit or two 
 base name. Cleanup and the Proxy VM detach only touch resources named exactly that way.
 
 Supports Azure Instant Access Snapshots for Ultra / v2 disks via useInstantSnapshots config flag.
+This flag only applies when useRestorePoints is off. With restore points, instant access snapshots
+are used only on the staging path described below, and always.
 
 When useRestorePoints is enabled in the config, the script uses Azure VM Restore Points
 (ApplicationConsistent mode) for cross-disk consistency instead of individual disk snapshots.
@@ -46,8 +48,9 @@ restore point is not assumed to restore into a different zone. With restorePoint
      of a Premium SSD v2 / Ultra disk that is still hydrating), then takes an incremental instant
      access snapshot of each (ZRS where available, or snapshotStorageType).
   4. Creates the Proxy VM's disks from those snapshots in the target subscription and zone.
-  5. A later run deletes the staging snapshots after snapDaysToKeep and the restored disks after
-     restoredDiskDaysToKeep, but never a restored disk whose snapshot is still copying.
+  5. Staging snapshots are deleted after snapDaysToKeep. The restored staging disks from previous
+     runs are deleted at the end of a successful run, but never a restored disk whose snapshot is
+     still copying.
 When the subscription and zone match, the disks are restored directly into the target (no staging).
 Premium SSD v2 and Ultra disks that have no zone (non-zonal) can't be attached to a non-zonal VM
 until a background copy of up to 24 hours finishes, so the script waits for it in that case.
@@ -62,7 +65,9 @@ The script performs the following tasks:
    validate the source and target subscriptions, find the source disks on the source VM
    (sourceDiskPrefix), look up the Proxy VM's zone, and check the generated names fit in 80
    characters. This happens before the freeze so a bad config fails early.
-   Then clean up expired snapshots / restore points and cloned disks created by this script.
+   Takes a lock so only one run per Proxy VM runs at a time (exit 16 if another run is active).
+   Then clean up expired snapshots and restore points, and list the Managed Disks left from
+   previous runs. Those disks are not deleted yet, they are deleted at the end (step 11).
 1. SSH to PROD VM - Freeze IRIS ODB
    ** ssh <user>@<iris_host> 'sudo <instafreeze>'
    ** Also sends command via sleep to automatically 'instathaw' after x minutes
@@ -81,7 +86,8 @@ The script performs the following tasks:
 5. Azure - Create new Managed Disks from the snapshots/disk restore points for the Proxy VM
    ** Created in the Proxy VM's availability zone, not necessarily the source disk's zone
 6. Azure - Wait for Managed Disk to be ready
-   ** Instant access: skipped, disk is immediately usable (reads served from snapshot)
+   ** Instant access and zonal disk: skipped, disk is immediately usable (reads served from snapshot)
+   ** Instant access but non-zonal disk: waits for background copy (can't attach until it finishes)
    ** Standard: waits for background copy to reach 100%
 7. Proxy VM - Prep the VM for the refreshed Managed Disks
    ** Checks if mounted/active before unmounting (skips if not present)
@@ -92,16 +98,25 @@ The script performs the following tasks:
 10. Proxy VM - Re-Mount the refreshed Managed Disks
    ** vgchange -ay <volume_groups>
    ** mount <using dev mapper>
-11. Rubrik backup begins
+11. Azure - Delete the Managed Disks from previous runs (best effort, never fails the run)
+   ** Only after steps 1-10 succeeded, so this run's disks are never touched
+   ** Deletes the Proxy VM's older cloned disks and the older restored staging disks
+   ** Keeps a disk that is still attached, and a restored disk whose snapshot is still copying
+   ** Prints which disks were deleted and which were kept, and why
+12. Rubrik backup begins
 
-The snapshot and the cloned Managed Disks will be the same name as the source disk
-but appended with a 'suffix' and datestamped.
+The snapshot and the cloned Managed Disks are named <base name>-<suffix>-<datestamp>, where the
+base name is the source disk name (or the name cut by diskNameStripAfter) and the suffixes come
+from sourceSnapshotSuffix and targetDiskSuffix.
+
+The script must run as root (sudo pwsh -File ...) because the Proxy VM steps use lvm, mount and
+a SCSI rescan. It exits with code 15 before changing anything if it isn't root.
 
 .NOTES
 Written by Steven Tong for usage with Rubrik
 GitHub: stevenctong
 Date: 8/30/24
-Updated: 12/21/26
+Updated: 12/22/26
 
 EXIT CODES:
   0  Success
@@ -120,6 +135,8 @@ EXIT CODES:
   12 Timed out waiting for snapshots / disk restore points, or an existing one was not found
   13 Proxy VM not found
   14 Staging resource group not found in the source subscription
+  15 Not running as root, but the Proxy VM steps need root (run with sudo)
+  16 Another run is already in progress for this Proxy VM (lock file in the log directory)
   20 Too many retries creating a Managed Disk
   22 Failed to restore a disk from a disk restore point into the staging resource group
   23 Timed out waiting for the restored staging disks to hydrate
@@ -213,7 +230,8 @@ PRE-REQUISITES:
 
    c. Assign the Custom Role to the MI on each Resource Group that the
       script needs access to (source RG for snapshots, target RG for
-      Proxy VM and cloned disks):
+      Proxy VM and cloned disks, and the staging RG in the source subscription
+      when restore points go through staging):
       - Go to the Resource Group -> Access control (IAM) -> Add role
         assignment -> Select the Custom Role -> For Members, choose
         'Managed identity' and select the MI
@@ -223,9 +241,9 @@ PRE-REQUISITES:
  See rubrik_az_config.psd1 for an example.
 
  .EXAMPLE
- ./Rubrik-New-v2-Ultra-Snapshot.ps1 -configFile 'rubrik_az_config.psd1'
+ sudo pwsh -File ./Rubrik-New-v2-Ultra-Snapshot.ps1 -configFile 'rubrik_az_config.psd1'
  Execute the script according to the variables in the config file. Specify
- variables such as mount points, VG, and LV within the config file.
+ variables such as mount points, VG, and LV within the config file. Run as root.
 
 #>
 
@@ -245,6 +263,10 @@ if ($missingModules) {
 }
 Import-Module Az.Accounts
 Import-Module Az.Compute
+
+# Printed at the start of every run so the log shows which copy of the script ran.
+# Keep this in sync with the "Updated" date in the header when the script changes.
+$scriptUpdated = '12/22/26'
 
 $date = Get-Date
 # $dateString will be appended to all snapshots and managed disks
@@ -301,9 +323,10 @@ if (-not (Test-Path variable:stagingResourceGroup)) {
 if (-not (Test-Path variable:restoredDiskSuffix)) {
   $restoredDiskSuffix = 'rubrik-rst'
 }
-if (-not (Test-Path variable:restoredDiskDaysToKeep)) {
-  $restoredDiskDaysToKeep = 1
-}
+# Managed Disks from previous runs (the Proxy VM's cloned disks and the restored staging disks) are
+# deleted at the end of a successful run, not by age. These start empty and are filled by the cleanup step.
+$previousCloneDisks = @()
+$previousRestoredDisks = @()
 if (-not (Test-Path variable:snapshotStorageType)) {
   $snapshotStorageType = ''
 }
@@ -367,6 +390,9 @@ Start-Transcript -path $logPath -append
 
 Write-Host ""
 Write-Host "Starting Azure snapshot and clone script on $(hostname)"
+$scriptFile = Get-Item -Path $PSCommandPath -ErrorAction SilentlyContinue
+Write-Host "Script: $PSCommandPath"
+Write-Host "Script updated: $scriptUpdated (file last modified: $(if ($scriptFile) { $scriptFile.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss') } else { 'unknown' }))"
 Write-Host "Config file: $configFile"
 Write-Host "Date: $date"
 Write-Host "Date string (appended to resources): $dateString"
@@ -389,6 +415,15 @@ Write-Host "  Proxy disk unmount: $executeProxyDiskUnmountCommands"
 Write-Host "  Azure disk detach: $executeAzureDiskDetach"
 Write-Host "  Azure disk attach: $executeAzureDiskAttach"
 Write-Host "  Proxy mount: $executeProxyMountCommands"
+
+# The Proxy VM steps (SCSI rescan, lvm, mount, umount) need root. Check now, before anything is changed.
+if ($IsLinux -and ($executeProxyDiskUnmountCommands -or $executeAzureDiskDetach -or $executeAzureDiskAttach -or $executeProxyMountCommands)) {
+  $currentUid = ([string](id -u)).Trim()
+  if ($currentUid -ne '0') {
+    Write-Error "This script must run as root because the Proxy VM steps use lvm, mount and a SCSI rescan (running as uid $currentUid). Run it with: sudo pwsh -File $PSCommandPath -configFile $configFile"
+    exit 15
+  }
+}
 Write-Host "  Copy tags from source disk: $copyTagsFromSource"
 Write-Host "  Use Restore Points: $useRestorePoints"
 if ($useRestorePoints) {
@@ -410,6 +445,44 @@ if ($sourceDiskPrefix) {
   Write-Host "  Source disks (explicit list): $($sourceDisks.Count)"
 }
 Write-Host ""
+
+# Only one run at a time per Proxy VM. A second run would treat the first run's disks as "previous"
+# and could detach or delete them. The lock is a file in the log directory holding the PID of the run.
+# A lock whose process is gone (a crashed run) is detected and replaced.
+$lockPath = Join-Path $logDir ("rubrik_snapshot_" + $proxyVM + ".lock")
+$lockAcquired = $false
+for ($lockTry = 0; $lockTry -lt 2 -and -not $lockAcquired; $lockTry++) {
+  try {
+    $lockStream = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    $lockWriter = New-Object System.IO.StreamWriter($lockStream)
+    $lockWriter.WriteLine("$PID|$(hostname)|$($date.ToString('yyyy-MM-dd HH:mm:ss'))|$configFile")
+    $lockWriter.Close()
+    $lockAcquired = $true
+  } catch [System.IO.IOException] {
+    $lockInfo = (Get-Content -Path $lockPath -ErrorAction SilentlyContinue | Select-Object -First 1)
+    $lockParts = if ($lockInfo) { $lockInfo -split '\|' } else { @() }
+    $lockPid = if ($lockParts.Count -gt 0 -and $lockParts[0] -match '^\d+$') { [int]$lockParts[0] } else { 0 }
+    $lockProcess = if ($lockPid -gt 0) { Get-Process -Id $lockPid -ErrorAction SilentlyContinue } else { $null }
+    # A process with the same PID that started after the lock was written is a different process (PID reuse)
+    $lockStarted = [datetime]::MinValue
+    if ($lockParts.Count -gt 2 -and [datetime]::TryParse($lockParts[2], [ref]$lockStarted) -and $lockProcess) {
+      if ($lockProcess.StartTime -gt $lockStarted.AddSeconds(30)) { $lockProcess = $null }
+    }
+    if ($lockProcess -and $lockProcess.ProcessName -match 'pwsh|powershell') {
+      Write-Error "Another run is in progress for Proxy VM '$proxyVM' (PID $lockPid, started $($lockParts[2]), config $($lockParts[3])). Lock file: $lockPath. If that run is no longer running, delete the lock file."
+      exit 16
+    }
+    Write-Host "Removing a stale lock from a run that is no longer running (PID $lockPid): $lockPath" -foregroundcolor yellow
+    Remove-Item -Path $lockPath -Force -ErrorAction SilentlyContinue
+  }
+}
+if (-not $lockAcquired) {
+  Write-Error "Could not create the lock file $lockPath, exiting..."
+  exit 16
+}
+# Everything from here to the end of the script runs inside this try, so the lock is released by the
+# finally block at the very end, including when a step calls exit N on an error.
+try {
 
 # Delete log files older than 60 days
 $logRetentionDays = 60
@@ -457,7 +530,8 @@ $DEVMAPPER_LIST = @(for ($i = 0; $i -lt $VG_LIST.count; $i++) {
 
 ##### END - VARIABLES #####
 
-# Deletes Azure snapshots or Managed Disks older than a cutoff date.
+# Deletes Azure snapshots older than a cutoff date (snapDaysToKeep). Disks are not deleted by age,
+# see Get-PreviousAzureDisks and Remove-AzureDiskList.
 # Only touches resources named exactly <base name>-<NameSuffix>-<yyyy-MM-dd_HHmm>,
 # i.e. the ones this script creates. Anything else in the resource group is left alone.
 function Remove-ExpiredAzureResources {
@@ -521,53 +595,139 @@ function Remove-ExpiredAzureResources {
   Write-Host "${ResourceType} cleanup summary: $deletedCount deleted, $keptCount kept" -foregroundcolor green
 }
 
-# Deletes the restored staging disks older than a cutoff date from the staging resource group.
-# Only touches disks named exactly <base name>-<restoredDiskSuffix>-<yyyy-MM-dd_HHmm>.
-# An instant access snapshot depends on its source disk until the snapshot's background copy
-# completes, so a restored disk is kept until the matching snapshot reports CompletionPercent 100.
-function Remove-ExpiredRestoredDisks {
+# Lists the Managed Disks this script created in an earlier run, from a list of disks in a resource group.
+# Only disks named exactly <base name>-<DiskSuffix>-<yyyy-MM-dd_HHmm> are returned, and never the
+# disks of the current run ($CurrentDateString). Nothing is deleted here.
+function Get-PreviousAzureDisks {
   param (
-    [string]$ResourceGroup,
     [array]$Resources,
     [string]$DiskSuffix,
-    [string]$SnapshotSuffix,
-    [datetime]$CutoffDate,
-    [array]$BaseNames
+    [array]$BaseNames,
+    [string]$CurrentDateString
   )
-  $deletedCount = 0
-  $keptCount = 0
+  $previous = @()
   foreach ($baseName in $BaseNames) {
     $namePattern = '^' + [regex]::Escape($baseName) + '-' + [regex]::Escape($DiskSuffix) + '-(\d{4}-\d{2}-\d{2}_\d{4})$'
     foreach ($resource in $Resources) {
       if ($resource.Name -match $namePattern) {
         $dateKey = $matches[1]
-        $dateStamp, $time = $dateKey -split '_'
-        $time = $time.Insert(2, ':')
-        $resourceDate = [datetime]::ParseExact("$dateStamp $time", 'yyyy-MM-dd HH:mm', $null)
-        if ($resourceDate -ge $CutoffDate) {
-          Write-Host "    Keeping: $($resource.Name)"
-          $keptCount++
-          continue
-        }
-        $snapshotName = "${baseName}-${SnapshotSuffix}-${dateKey}"
-        $snapshot = Get-AzSnapshot -ResourceGroupName $ResourceGroup -SnapshotName $snapshotName -ErrorAction SilentlyContinue
-        if ($snapshot -and $snapshot.CompletionPercent -lt 100) {
-          Write-Host "    Keeping: $($resource.Name) - snapshot $snapshotName is still copying ($($snapshot.CompletionPercent)%)" -foregroundcolor yellow
-          $keptCount++
-          continue
-        }
-        Write-Host "    Deleting: $($resource.Name)"
-        try {
-          $result = Remove-AzDisk -ResourceGroupName $ResourceGroup -DiskName $resource.Name -Force -ErrorAction Stop
-          Write-Host "    Deletion result: $($result.Status)"
-          $deletedCount++
-        } catch {
-          Write-Host "    WARNING: Failed to delete $($resource.Name) - $($_.Exception.Message)" -foregroundcolor red
+        if ($dateKey -ne $CurrentDateString) {
+          $previous += [pscustomobject]@{ Name = $resource.Name; BaseName = $baseName; DateKey = $dateKey }
         }
       }
     }
   }
-  Write-Host "restored disk cleanup summary: $deletedCount deleted, $keptCount kept" -foregroundcolor green
+  return @($previous | Sort-Object DateKey, Name)
+}
+
+# Deletes the Managed Disks in a list from Get-PreviousAzureDisks.
+# For the restored staging disks pass SnapshotSuffix and SnapshotResourceGroup: an instant access snapshot
+# depends on its source disk until the snapshot's background copy completes, so a restored disk is kept
+# until the matching snapshot reports CompletionPercent 100.
+# A disk that is still attached to a VM is kept. Background copies are not a reason to keep a disk.
+# Returns an object with Deleted (names) and Kept (objects with Name and Reason) for the final summary.
+function Remove-AzureDiskList {
+  param (
+    [string]$ResourceGroup,
+    [array]$Disks,
+    [string]$DiskSuffix,
+    [string]$CurrentDateString,
+    [array]$ProtectedNames,
+    [string]$SnapshotSuffix,
+    [string]$SnapshotResourceGroup
+  )
+  $deleted = @()
+  $kept = @()
+  # All snapshots in the snapshot resource group, read once, to find the ones taken from each disk
+  $allSnapshots = @()
+  if ($SnapshotSuffix) {
+    $allSnapshots = @(Get-AzSnapshot -ResourceGroupName $SnapshotResourceGroup -ErrorAction SilentlyContinue)
+  }
+  foreach ($disk in $Disks) {
+    # Only ever delete a disk named exactly <base name>-<DiskSuffix>-<datestamp> from an earlier run.
+    # This is checked again here, right before the delete, on top of how the list was built.
+    $expectedName = "$($disk.BaseName)-${DiskSuffix}-$($disk.DateKey)"
+    if ($disk.Name -ne $expectedName -or $disk.DateKey -eq $CurrentDateString -or $ProtectedNames -contains $disk.Name) {
+      $reason = "not a disk from a previous run of this script, left alone"
+      Write-Host "    Keeping: $($disk.Name) - $reason" -foregroundcolor yellow
+      $kept += [pscustomobject]@{ Name = $disk.Name; Reason = $reason }
+      continue
+    }
+    # Look at the disk itself: only delete a disk that is finished copying and not attached to a VM
+    $diskNow = Get-AzDisk -DiskName $disk.Name -ResourceGroupName $ResourceGroup -ErrorAction SilentlyContinue
+    if (-not $diskNow) {
+      $reason = "not found, already deleted"
+      Write-Host "    Skipping: $($disk.Name) - $reason"
+      $kept += [pscustomobject]@{ Name = $disk.Name; Reason = $reason }
+      continue
+    }
+    if ($diskNow.ManagedBy -or $diskNow.DiskState -eq 'Attached') {
+      $attachedTo = if ($diskNow.ManagedBy) { $diskNow.ManagedBy.Split('/')[-1] } else { 'a VM' }
+      $reason = "still attached to $attachedTo"
+      Write-Host "    Keeping: $($disk.Name) - $reason" -foregroundcolor yellow
+      $kept += [pscustomobject]@{ Name = $disk.Name; Reason = $reason }
+      continue
+    }
+    # A disk from a previous run is deleted even if its own background copy is still running: once the
+    # new disks are mounted nothing uses it. The one dependency is a restored staging disk that is the
+    # source of a snapshot which is still copying (checked below).
+    if ($SnapshotSuffix) {
+      # An instant access snapshot depends on its source disk until the snapshot's background copy finishes.
+      # Find every snapshot taken from this disk (by the snapshot's source disk, not just by name) and keep
+      # the disk while any of them is still copying. The snapshot this script names is also checked.
+      $dependents = @($allSnapshots | Where-Object { $_.CreationData.SourceResourceId -and $_.CreationData.SourceResourceId -eq $diskNow.Id })
+      $snapshotName = "$($disk.BaseName)-${SnapshotSuffix}-$($disk.DateKey)"
+      $namedSnapshot = Get-AzSnapshot -ResourceGroupName $SnapshotResourceGroup -SnapshotName $snapshotName -ErrorAction SilentlyContinue
+      if ($namedSnapshot -and -not ($dependents | Where-Object { $_.Name -eq $namedSnapshot.Name })) {
+        $dependents += $namedSnapshot
+      }
+      $stillCopying = @($dependents | Where-Object { $null -ne $_.CompletionPercent -and $_.CompletionPercent -lt 100 })
+      if ($stillCopying.Count -gt 0) {
+        $reason = "snapshot $($stillCopying[0].Name) is still copying ($($stillCopying[0].CompletionPercent)%)"
+        Write-Host "    Keeping: $($disk.Name) - $reason" -foregroundcolor yellow
+        $kept += [pscustomobject]@{ Name = $disk.Name; Reason = $reason }
+        continue
+      }
+    }
+    Write-Host "    Deleting: $($disk.Name)"
+    try {
+      $result = Remove-AzDisk -ResourceGroupName $ResourceGroup -DiskName $disk.Name -Force -ErrorAction Stop
+      Write-Host "    Deletion result: $($result.Status)"
+      $deleted += $disk.Name
+    } catch {
+      $reason = "delete failed: $($_.Exception.Message)"
+      Write-Host "    WARNING: Failed to delete $($disk.Name) - $($_.Exception.Message)" -foregroundcolor red
+      $kept += [pscustomobject]@{ Name = $disk.Name; Reason = $reason }
+    }
+  }
+  return [pscustomobject]@{ Deleted = $deleted; Kept = $kept }
+}
+
+# Prints one status line per poll for a step that waits on several disks, then the disks still waiting.
+# e.g. "2026-12-22 00:50:54: Restored disks hydrating: 1 of 4 complete, 3 waiting, overall 25% (00:03:40 elapsed, next poll in 30s)"
+# $Pending is a list of hashtables with Name, Pct and optionally Access. Completed disks count as 100%.
+function Write-PollStatus {
+  param (
+    [string]$Label,
+    [int]$Done,
+    [int]$Total,
+    [array]$Pending,
+    [int]$ElapsedSecs,
+    [int]$NextPollSecs
+  )
+  $pctSum = $Done * 100
+  foreach ($p in $Pending) {
+    if ($p.Pct) { $pctSum += $p.Pct }
+  }
+  $overall = if ($Total -gt 0) { [math]::Round($pctSum / $Total) } else { 0 }
+  $elapsedText = '{0:hh\:mm\:ss}' -f [timespan]::FromSeconds($ElapsedSecs)
+  $time = Get-Date -format "yyyy-MM-dd HH:mm:ss"
+  Write-Host "${time}: ${Label}: $Done of $Total complete, $(@($Pending).Count) waiting, overall ${overall}% (${elapsedText} elapsed, next poll in ${NextPollSecs}s)"
+  foreach ($p in $Pending) {
+    $accessText = if ($p.Access) { ", access: $($p.Access)" } else { '' }
+    $pctText = if ($null -ne $p.Pct) { "$($p.Pct)%" } else { 'n/a' }
+    Write-Host "  $($p.Name): ${pctText}${accessText}"
+  }
 }
 
 # Sends the IRIS ODB thaw command via SSH if Epic commands are enabled
@@ -1002,7 +1162,9 @@ if ($executeConnectToAzure) {
   }
 }
 
-#### Cleanup older snapshots and cloned Managed Disks ####
+#### Cleanup older snapshots and restore points, and list the disks from previous runs ####
+# Snapshots and restore points are deleted by age here. Managed Disks from previous runs are only
+# listed here and are deleted at the end of a successful run.
 
 if ($executeAzureCleanup) {
   $stepStart = Get-Date
@@ -1066,12 +1228,13 @@ if ($executeAzureCleanup) {
         -NameSuffix $sourceSnapshotSuffix -CutoffDate $snapCutoff -RetentionDays $snapDaysToKeep `
         -ResourceType 'snapshot' -BaseNames $diskBaseNames
 
-      $restoredCutoff = $date.AddDays(-$restoredDiskDaysToKeep)
-      Write-Host "Looking for and cleaning up restored staging disks older than: $restoredCutoff" -foregroundcolor green
+      # Restored staging disks from earlier runs are only listed here. They are deleted at the end of
+      # a successful run, never while this run is in progress.
       $azRestoredDisks = Get-AzDisk -ResourceGroup $stagingResourceGroup -ErrorAction Stop
-      Remove-ExpiredRestoredDisks -ResourceGroup $stagingResourceGroup -Resources $azRestoredDisks `
-        -DiskSuffix $restoredDiskSuffix -SnapshotSuffix $sourceSnapshotSuffix -CutoffDate $restoredCutoff `
-        -BaseNames $diskBaseNames
+      $previousRestoredDisks = @(Get-PreviousAzureDisks -Resources $azRestoredDisks -DiskSuffix $restoredDiskSuffix `
+        -BaseNames $diskBaseNames -CurrentDateString $dateString)
+      Write-Host "Restored staging disks from previous runs ($($previousRestoredDisks.Count)), to be deleted at the end of a successful run:" -foregroundcolor green
+      foreach ($d in $previousRestoredDisks) { Write-Host "    $($d.Name)" }
     }
   } else {
     # Clean up old individual snapshots (only when not using restore points)
@@ -1083,17 +1246,19 @@ if ($executeAzureCleanup) {
       -ResourceType 'snapshot' -BaseNames $diskBaseNames
   }
 
-  # Clean up old cloned Managed Disks (always runs regardless of restore point mode)
-  $diskCutoff = $date.AddDays(-$clonedDisksDaysToKeep)
-  Write-Host "Looking for and cleaning up Managed Disk clones older than: $diskCutoff" -foregroundcolor green
+  # List the Proxy VM's cloned Managed Disks from earlier runs (always runs regardless of restore point mode).
+  # They are deleted at the end of a successful run, once the disks of this run are in place. Nothing
+  # is deleted here, so the disks the Proxy VM is using and any background copy are not disturbed.
+  Write-Host "Looking for cloned Managed Disks from previous runs in $targetResourceGroup..." -foregroundcolor green
   if ($sourceSubscriptionId -ne $targetSubscriptionId) {
     $azCtx = Set-AzContext -subscription $targetSubscriptionId -ErrorAction Stop
     Write-Host "Switched subscription context to: $($azCtx.Subscription.Name) ($targetSubscriptionId)"
   }
   $azDisks = Get-AzDisk -ResourceGroup $targetResourceGroup -ErrorAction Stop
-  Remove-ExpiredAzureResources -ResourceGroup $targetResourceGroup -Resources $azDisks `
-    -NameSuffix $targetDiskSuffix -CutoffDate $diskCutoff -RetentionDays $clonedDisksDaysToKeep `
-    -ResourceType 'disk' -BaseNames $diskBaseNames
+  $previousCloneDisks = @(Get-PreviousAzureDisks -Resources $azDisks -DiskSuffix $targetDiskSuffix `
+    -BaseNames $diskBaseNames -CurrentDateString $dateString)
+  Write-Host "Cloned disks from previous runs ($($previousCloneDisks.Count)), to be deleted at the end of a successful run:" -foregroundcolor green
+  foreach ($d in $previousCloneDisks) { Write-Host "    $($d.Name)" }
 
   if ($sourceSubscriptionId -ne $targetSubscriptionId) {
     $azCtx = Set-AzContext -subscription $sourceSubscriptionId -ErrorAction Stop
@@ -1248,10 +1413,8 @@ if ($executeAzureSnapshot -and $useRestorePoints) {
       Write-Host "${currentTime}: All disk restore points ready ($($readyDisks.Count) disks, ${elapsed}s elapsed)" -foregroundcolor green
       $allDiskRPsReady = $true
     } else {
-      Write-Host "${currentTime}: Waiting for disk restore points (${elapsed}s elapsed, next poll in ${drpPollSecs}s)..."
-      foreach ($pd in $pendingDisks) {
-        Write-Host "  $($pd.Name): $($pd.Pct)% complete, access: $($pd.Access)"
-      }
+      Write-PollStatus -Label "Disk restore points" -Done @($readyDisks).Count -Total (@($readyDisks).Count + @($pendingDisks).Count) `
+        -Pending $pendingDisks -ElapsedSecs $elapsed -NextPollSecs $drpPollSecs
       Start-Sleep $drpPollSecs
     }
   }
@@ -1345,10 +1508,8 @@ if ($executeAzureSnapshot -and $useRestorePoints -and $restoreViaSnapshot) {
         }
       }
       if ($restoredComplete.Count -lt $diskCount) {
-        Write-Host "${currentTime}: Waiting for restored disks to hydrate (${elapsed}s elapsed, next poll in ${hydrationPollSecs}s)..."
-        foreach ($pd in $pendingRestored) {
-          Write-Host "  $($pd.Name): $($pd.Pct)% complete"
-        }
+        Write-PollStatus -Label "Restored disks hydrating" -Done $restoredComplete.Count -Total $diskCount `
+          -Pending $pendingRestored -ElapsedSecs $elapsed -NextPollSecs $hydrationPollSecs
         Start-Sleep $hydrationPollSecs
       }
     }
@@ -1623,7 +1784,18 @@ if ($executeManagedDiskClone) {
     $emailBody += "${currentTime}: Creating cloned Managed Disks from snapshots ($snapshotMode) `n"
     Write-Host ""
     if ($instantClone) {
-      Write-Host "Creating Managed Disks from instant access snapshots (disks are usable immediately after creation)..." -foregroundcolor green
+      # A zonal disk can be attached right away. A disk with no zone can't be attached to a non-zonal VM
+      # until its background copy finishes (see the Premium SSD v2 limits for non-zonal disks).
+      $anySourceZone = $false
+      foreach ($disk in $sourceDisks) {
+        $zonesOfDisk = $sourceDiskInfo[$disk].Zones
+        if ($zonesOfDisk -and @($zonesOfDisk).Count -gt 0) { $anySourceZone = $true }
+      }
+      if ($proxyZone -or $anySourceZone) {
+        Write-Host "Creating Managed Disks from instant access snapshots (zonal disks are usable immediately after creation)..." -foregroundcolor green
+      } else {
+        Write-Host "Creating Managed Disks from instant access snapshots (these disks have no zone, so the background copy must finish before they can be attached)..." -foregroundcolor yellow
+      }
     } else {
       Write-Host "Creating Managed Disks from incremental snapshots (background copy required before use)..." -foregroundcolor green
     }
@@ -1774,10 +1946,8 @@ if ($executeManagedDiskClone) {
         }
       }
       if ($diskComplete.count -lt $diskCount) {
-        Write-Host "${currentTime}: Waiting for disk background copy (${elapsed}s elapsed, next poll in ${diskPollSecs}s)..."
-        foreach ($pd in $pendingCopyDisks) {
-          Write-Host "  $($pd.Name): $($pd.Pct)% complete"
-        }
+        Write-PollStatus -Label "Cloned disks background copy" -Done $diskComplete.count -Total $diskCount `
+          -Pending $pendingCopyDisks -ElapsedSecs $elapsed -NextPollSecs $diskPollSecs
         Start-Sleep $diskPollSecs
       }
     } # while disk copy polling
@@ -2070,6 +2240,124 @@ if ($executeProxyMountCommands) {
   df -h
 }
 
+#### Delete the Managed Disks from previous runs ####
+# This is the last step, so it only runs after a successful run (every failure above exits first) and
+# the disks of this run, which may still be copying in the background, are never touched. The list was
+# built at the start of the run from the disk names, and never includes this run's datestamp.
+# Only disks named exactly <base name>-<suffix>-<datestamp> are ever deleted (checked again per disk).
+$diskDeleted = @()
+$diskKept = @()
+if (-not $executeAzureCleanup) {
+  Write-Host ""
+  Write-Host "Managed Disk cleanup was not run (executeAzureCleanup is off)" -foregroundcolor yellow
+} else {
+  $currentTime = Get-Date -format "yyyy-MM-dd HH:mm"
+  $emailBody += "${currentTime}: Deleting Managed Disks from previous runs `n"
+  Write-Host ""
+  Write-Host "Deleting Managed Disks from previous runs..." -foregroundcolor green
+  $safeToDelete = $true
+  $skipReason = ''
+
+  # Only delete the old disks if this run's cloned disks exist, and are attached if this run attached them.
+  # Otherwise the old disks could be the only usable copy.
+  if (-not $executeManagedDiskClone) {
+    $skipReason = "this run did not create new cloned disks (executeManagedDiskClone is off)"
+    $safeToDelete = $false
+  } else {
+    if ($executeConnectToAzure -and $sourceSubscriptionId -ne $targetSubscriptionId) {
+      $azCtx = Set-AzContext -subscription $targetSubscriptionId -ErrorAction Stop
+    }
+    foreach ($disk in $sourceDisks) {
+      $currentCloneName = $sourceDiskToTargetDisk[$disk]
+      $currentClone = Get-AzDisk -DiskName $currentCloneName -ResourceGroupName $targetResourceGroup -ErrorAction SilentlyContinue
+      if (-not $currentClone) {
+        $skipReason = "this run's cloned disk $currentCloneName was not found"
+        $safeToDelete = $false
+      }
+    }
+    if ($safeToDelete -and $executeAzureDiskAttach) {
+      $proxyNow = Get-AzVM -ResourceGroupName $targetResourceGroup -Name $proxyVM -ErrorAction Stop
+      $attachedNames = @($proxyNow.StorageProfile.DataDisks | ForEach-Object { $_.Name })
+      foreach ($disk in $sourceDisks) {
+        $currentCloneName = $sourceDiskToTargetDisk[$disk]
+        if ($attachedNames -notcontains $currentCloneName) {
+          $skipReason = "this run's cloned disk $currentCloneName is not attached to $proxyVM"
+          $safeToDelete = $false
+        }
+      }
+    }
+  }
+
+  if ($safeToDelete) {
+    if ($previousCloneDisks.Count -gt 0) {
+      Write-Host "Deleting $($previousCloneDisks.Count) cloned disk(s) from previous runs in ${targetResourceGroup}:" -foregroundcolor green
+      $cloneResult = Remove-AzureDiskList -ResourceGroup $targetResourceGroup -Disks $previousCloneDisks `
+        -DiskSuffix $targetDiskSuffix -CurrentDateString $dateString -ProtectedNames $sourceDisks
+      foreach ($name in $cloneResult.Deleted) { $diskDeleted += "${targetResourceGroup}/${name}" }
+      foreach ($k in $cloneResult.Kept) { $diskKept += [pscustomobject]@{ Name = "${targetResourceGroup}/$($k.Name)"; Reason = $k.Reason } }
+    }
+    if ($previousRestoredDisks.Count -gt 0) {
+      if ($executeConnectToAzure -and $sourceSubscriptionId -ne $targetSubscriptionId) {
+        $azCtx = Set-AzContext -subscription $sourceSubscriptionId -ErrorAction Stop
+      }
+      Write-Host "Deleting $($previousRestoredDisks.Count) restored staging disk(s) from previous runs in ${stagingResourceGroup}:" -foregroundcolor green
+      $restoredResult = Remove-AzureDiskList -ResourceGroup $stagingResourceGroup -Disks $previousRestoredDisks `
+        -DiskSuffix $restoredDiskSuffix -CurrentDateString $dateString -ProtectedNames $sourceDisks `
+        -SnapshotSuffix $sourceSnapshotSuffix -SnapshotResourceGroup $stagingResourceGroup
+      foreach ($name in $restoredResult.Deleted) { $diskDeleted += "${stagingResourceGroup}/${name}" }
+      foreach ($k in $restoredResult.Kept) { $diskKept += [pscustomobject]@{ Name = "${stagingResourceGroup}/$($k.Name)"; Reason = $k.Reason } }
+    }
+  } else {
+    Write-Host "  Skipping the delete: $skipReason, so the previous disks are kept" -foregroundcolor yellow
+    foreach ($d in $previousCloneDisks) {
+      $diskKept += [pscustomobject]@{ Name = "${targetResourceGroup}/$($d.Name)"; Reason = "cleanup skipped: $skipReason" }
+    }
+    foreach ($d in $previousRestoredDisks) {
+      $diskKept += [pscustomobject]@{ Name = "${stagingResourceGroup}/$($d.Name)"; Reason = "cleanup skipped: $skipReason" }
+    }
+  }
+
+  # The disks of this run are always kept. They may still be copying in the background, so report
+  # the real status of each one instead of assuming it.
+  if ($executeConnectToAzure -and $sourceSubscriptionId -ne $targetSubscriptionId) {
+    $azCtx = Set-AzContext -subscription $targetSubscriptionId -ErrorAction Stop
+  }
+  foreach ($disk in $sourceDisks) {
+    $cloneName = $sourceDiskToTargetDisk[$disk]
+    $cloneNow = Get-AzDisk -DiskName $cloneName -ResourceGroupName $targetResourceGroup -ErrorAction SilentlyContinue
+    $cloneStatus = if (-not $cloneNow) { "not found" }
+      elseif ($null -ne $cloneNow.CompletionPercent -and $cloneNow.CompletionPercent -lt 100) { "background copy $($cloneNow.CompletionPercent)%" }
+      else { "copy complete" }
+    $diskKept += [pscustomobject]@{ Name = "${targetResourceGroup}/${cloneName}"; Reason = "this run's cloned disk, in use by the Proxy VM ($cloneStatus)" }
+  }
+  if ($restoreViaSnapshot -and $executeAzureSnapshot) {
+    if ($executeConnectToAzure -and $sourceSubscriptionId -ne $targetSubscriptionId) {
+      $azCtx = Set-AzContext -subscription $sourceSubscriptionId -ErrorAction Stop
+    }
+    foreach ($disk in $sourceDisks) {
+      $restoredName = $sourceDiskToRestored[$disk]
+      $restoredNow = Get-AzDisk -DiskName $restoredName -ResourceGroupName $stagingResourceGroup -ErrorAction SilentlyContinue
+      $restoredStatus = if (-not $restoredNow) { "disk not found" }
+        elseif ($null -ne $restoredNow.CompletionPercent -and $restoredNow.CompletionPercent -lt 100) { "disk copy $($restoredNow.CompletionPercent)%" }
+        else { "disk copy complete" }
+      $snapNow = Get-AzSnapshot -ResourceGroupName $stagingResourceGroup -SnapshotName $sourceDiskToSnapshot[$disk] -ErrorAction SilentlyContinue
+      $snapStatus = if (-not $snapNow) { "snapshot not found" }
+        elseif ($null -ne $snapNow.CompletionPercent -and $snapNow.CompletionPercent -lt 100) { "snapshot copy $($snapNow.CompletionPercent)%" }
+        else { "snapshot copy complete" }
+      $diskKept += [pscustomobject]@{ Name = "${stagingResourceGroup}/${restoredName}"; Reason = "this run's restored disk, kept until its snapshot finishes copying ($restoredStatus, $snapStatus)" }
+    }
+  }
+
+  # Summary of what happened to the Managed Disks (snapshots and restore points are not listed here)
+  Write-Host ""
+  Write-Host "Managed Disk cleanup summary:" -foregroundcolor green
+  Write-Host "  Deleted ($($diskDeleted.Count)):" -foregroundcolor green
+  if ($diskDeleted.Count -eq 0) { Write-Host "    (none)" }
+  foreach ($name in $diskDeleted) { Write-Host "    $name" }
+  Write-Host "  Kept ($($diskKept.Count)):" -foregroundcolor green
+  foreach ($k in $diskKept) { Write-Host "    $($k.Name) - $($k.Reason)" }
+}
+
 $endTime = Get-Date
 $elapsed = $endTime - $date
 $elapsedMins = [math]::Round($elapsed.TotalMinutes, 1)
@@ -2089,3 +2377,8 @@ if ($sendMail) {
 }
 
 exit 0
+
+} finally {
+  # Release the run lock on every way out of the script: success, error and exit N
+  Remove-Item -Path $lockPath -Force -ErrorAction SilentlyContinue
+}
