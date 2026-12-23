@@ -2432,7 +2432,22 @@ if ($executeManagedDiskClone) {
     Write-Host "Managed Disk created (ProvisioningState: $($result.ProvisioningState))" -foregroundcolor green
   } # foreach source disk
 
-  if ($instantClone -and -not $anyNonZonalClone -and -not $resuming) {
+  # The snapshot wait recorded each source snapshot's access state. A resumed run can use the fast
+  # path too when every snapshot is still InstantAccess or AvailableWithInstantAccess. If any state
+  # is Available or unknown, wait for the cloned disks' background copy instead.
+  $instantSnapshotsReady = $instantClone -and -not $anyNonZonalClone
+  if ($instantSnapshotsReady) {
+    foreach ($disk in $sourceDisks) {
+      $snapshotName = $sourceDiskToSnapshot[$disk]
+      $accessState = $sourceSnapshotInfo[$snapshotName].SnapshotAccessState
+      if ($accessState -notin @('InstantAccess', 'AvailableWithInstantAccess')) {
+        Write-Host "  Snapshot $snapshotName has access state '$accessState'; the cloned disks must finish background copy before attachment" -foregroundcolor yellow
+        $instantSnapshotsReady = $false
+        break
+      }
+    }
+  }
+  if ($instantSnapshotsReady) {
     # With instant access snapshots, the disk is backed by the instant access snapshot data.
     # Reads to any region are served directly from the snapshot, so the disk is usable
     # immediately after ProvisioningState = Succeeded. No need to wait for background copy.
@@ -2445,7 +2460,7 @@ if ($executeManagedDiskClone) {
     $sourceLabel = if ($useRestorePoints -and -not $restoreViaSnapshot) { "disk restore points" } elseif ($instantClone) { "instant access snapshots" } else { "incremental snapshots" }
     Write-Host "Waiting for $diskCount Managed Disk(s) to finish background copy (polling every ${diskPollSecs}s)..." -foregroundcolor green
     if ($resuming -and $instantClone -and -not $anyNonZonalClone) {
-      Write-Host "  Resume check: the snapshot's instant-access window may have expired; verifying each cloned disk is fully hydrated" -foregroundcolor yellow
+      Write-Host "  Resume check: at least one snapshot's instant-access window expired or its state is unknown; verifying each cloned disk is fully hydrated" -foregroundcolor yellow
     } else {
       Write-Host "  Managed Disks created from $sourceLabel require the background copy to complete before the disk can be attached"
     }
