@@ -1047,6 +1047,22 @@ function Get-DiskRestorePointStatus {
   return [pscustomobject]@{ Ready = $ready; Pending = $pending; Missing = $missing }
 }
 
+# Azure exposes the restore points in a collection through GET on the collection with
+# $expand=restorePoints, not through a GET on the nested /restorePoints path. Used by resume,
+# the creation throttle check, and age-based cleanup.
+function Get-CollectionRestorePoints {
+  $rpcArmId = "/subscriptions/$sourceSubscriptionId/resourceGroups/$sourceResourceGroup/providers/Microsoft.Compute/restorePointCollections/$restorePointCollectionName"
+  $rpcUri = "${rpcArmId}?api-version=2026-04-01&`$expand=restorePoints"
+  $response = Invoke-AzRestMethod -Path $rpcUri -Method GET -ErrorAction Stop
+  if ($response.StatusCode -ne 200) {
+    $errorBody = $response.Content | ConvertFrom-Json -ErrorAction SilentlyContinue
+    $detail = if ($errorBody.error.message) { $errorBody.error.message } else { $response.Content }
+    throw "Restore point collection GET returned HTTP $($response.StatusCode): $detail"
+  }
+  $collection = $response.Content | ConvertFrom-Json -ErrorAction Stop
+  return @($collection.properties.restorePoints)
+}
+
 # Resume support. Finds the newest run (datestamp) that is newer than the one mounted on the Proxy VM and
 # has restore points, restored disks, snapshots or cloned disks in Azure. Nothing is changed.
 # A run is identified by the datestamp in the names of everything it created.
@@ -1059,10 +1075,7 @@ function Get-ResumeRun {
   if ($sourceSubscriptionId -ne $targetSubscriptionId) { [void](Set-AzContext -Subscription $sourceSubscriptionId -ErrorAction Stop) }
   if ($useRestorePoints -and $restorePointCollectionName) {
     try {
-      $rpcArmId = "/subscriptions/$sourceSubscriptionId/resourceGroups/$sourceResourceGroup/providers/Microsoft.Compute/restorePointCollections/$restorePointCollectionName"
-      $rpResponse = Invoke-AzRestMethod -Path "${rpcArmId}/restorePoints?api-version=2026-04-01" -Method GET -ErrorAction Stop
-      if ($rpResponse.StatusCode -ne 200) { throw "Restore point list returned HTTP $($rpResponse.StatusCode)" }
-      foreach ($rp in @(($rpResponse.Content | ConvertFrom-Json -ErrorAction Stop).value)) {
+      foreach ($rp in @(Get-CollectionRestorePoints)) {
         if ($rp.name -match ('^' + [regex]::Escape($restorePointNamePrefix) + '-(\d{4}-\d{2}-\d{2}_\d{4})$')) {
           $key = $matches[1]
           if (-not $runs.ContainsKey($key)) { $runs[$key] = & $newRun $key }
@@ -1517,11 +1530,7 @@ if ($executeConnectToAzure) {
     # Check Azure throttle limit: max 3 restore points per VM per hour
     if (-not $resumeMode) { try {
       $existingRpc = Get-AzRestorePointCollection -ResourceGroupName $sourceResourceGroup -Name $restorePointCollectionName -ErrorAction Stop
-      # Construct ARM path manually (Get-AzRestorePointCollection .Id is null)
-      $rpcArmId = "/subscriptions/$sourceSubscriptionId/resourceGroups/$sourceResourceGroup/providers/Microsoft.Compute/restorePointCollections/$restorePointCollectionName"
-      $rpListUri = "${rpcArmId}/restorePoints?api-version=2026-04-01"
-      $rpListResponse = Invoke-AzRestMethod -Path $rpListUri -Method GET
-      $existingRPs = ($rpListResponse.Content | ConvertFrom-Json).value
+      $existingRPs = @(Get-CollectionRestorePoints)
       if ($existingRPs -and $existingRPs.Count -gt 0) {
         $oneHourAgo = (Get-Date).AddHours(-1)
         $recentRPs = foreach ($rp in $existingRPs) {
@@ -1634,11 +1643,12 @@ if ($executeAzureCleanup) {
     }
 
     if ($rpc) {
-      # Construct ARM path manually (Get-AzRestorePointCollection .Id is null)
-      $rpcArmId = "/subscriptions/$sourceSubscriptionId/resourceGroups/$sourceResourceGroup/providers/Microsoft.Compute/restorePointCollections/$restorePointCollectionName"
-      $rpListUri = "${rpcArmId}/restorePoints?api-version=2026-04-01"
-      $rpListResponse = Invoke-AzRestMethod -Path $rpListUri -Method GET
-      $rpList = ($rpListResponse.Content | ConvertFrom-Json).value
+      try {
+        $rpList = @(Get-CollectionRestorePoints)
+      } catch {
+        Write-Host "  WARNING: Could not list the collection's restore points, skipping restore point cleanup: $($_.Exception.Message)" -foregroundcolor yellow
+        $rpList = @()
+      }
 
       $rpDeletedCount = 0
       $rpKeptCount = 0
