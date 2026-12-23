@@ -1232,6 +1232,19 @@ function Show-ResumePlan {
   }
   $age = $Status.Age
   Write-Host ""
+  if ($restoreViaSnapshot) {
+    Write-Host "Restored disk hydration for run $($Status.DateKey):" -foregroundcolor green
+    foreach ($disk in $sourceDisks) {
+      $restoredName = "$($sourceDiskBase[$disk])-${restoredDiskSuffix}-$($Status.DateKey)"
+      $restored = $Status.Restored | Where-Object { $_.Name -eq $restoredName } | Select-Object -First 1
+      if ($restored) {
+        Write-Host "  ${restoredName}: $($restored.Pct)% complete"
+      } else {
+        Write-Host "  ${restoredName}: not found" -foregroundcolor yellow
+      }
+    }
+    Write-Host ""
+  }
   Write-Host "Resume plan" -foregroundcolor green
   Write-Host ("  Mounted on the Proxy VM now: {0}" -f $(if ($MountedKey) { $MountedKey } else { 'none of our disks' }))
   Write-Host ("  Run found:                   {0} (restore point {1}h {2}m old)" -f $Status.DateKey, [math]::Floor($age.TotalHours), $age.Minutes)
