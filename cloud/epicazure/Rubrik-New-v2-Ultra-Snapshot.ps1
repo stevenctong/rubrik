@@ -498,18 +498,25 @@ if (-Not (Test-Path $logDir)) {
 Start-Transcript -path $logPath -append
 
 Write-Host ""
-Write-Host "Starting Azure snapshot and clone script on $(hostname)"
+if ($cleanupMode) {
+  $cleanupSwitch = if ($cleanupAllResources) { '-cleanupAllResources' } else { '-cleanupUnusedResources' }
+  Write-Host "Starting Azure resource cleanup ($cleanupSwitch) on $(hostname)"
+  Write-Host "Finding script-owned Azure resources to clean up. Nothing is changed until you confirm." -foregroundcolor yellow
+} else {
+  Write-Host "Starting Azure snapshot and clone script on $(hostname)"
+}
 $scriptFile = Get-Item -Path $PSCommandPath -ErrorAction SilentlyContinue
 Write-Host "Script: $PSCommandPath"
 Write-Host "Script updated: $scriptUpdated (file last modified: $(if ($scriptFile) { $scriptFile.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss') } else { 'unknown' }))"
 Write-Host "Config file: $configFile"
 Write-Host "Date: $date"
-Write-Host "Date string (appended to resources): $dateString"
+if (-not $cleanupMode) { Write-Host "Date string (appended to resources): $dateString" }
 Write-Host "Log file: $logPath"
 if ($irisName) {
   Write-Host "IRIS instance: $irisName"
 }
 Write-Host ""
+if (-not $cleanupMode) {
 Write-Host "Execution flags:"
 Write-Host "  Epic commands: $executeEpicCommands"
 Write-Host "  Connect to Azure: $executeConnectToAzure"
@@ -524,9 +531,10 @@ Write-Host "  Proxy disk unmount: $executeProxyDiskUnmountCommands"
 Write-Host "  Azure disk detach: $executeAzureDiskDetach"
 Write-Host "  Azure disk attach: $executeAzureDiskAttach"
 Write-Host "  Proxy mount: $executeProxyMountCommands"
+}
 if ($cleanupMode) {
   $cleanupName = if ($cleanupAllResources) { 'all script-owned resources' } else { 'unused script-owned resources' }
-  Write-Host "  Standalone cleanup: $cleanupName (normal execution flags ignored)" -foregroundcolor yellow
+  Write-Host "Cleanup mode: $cleanupName. Only names built from the configured source disks and suffixes are considered." -foregroundcolor yellow
 }
 
 # The Proxy VM steps (SCSI rescan, lvm, mount, umount) need root. Check now, before anything is changed.
@@ -537,6 +545,7 @@ if ($IsLinux -and ($cleanupAllResources -or (-not $cleanupMode -and ($executePro
     exit 15
   }
 }
+if (-not $cleanupMode) {
 Write-Host "  Copy tags from source disk: $copyTagsFromSource"
 Write-Host "  Use Restore Points: $useRestorePoints"
 if ($useRestorePoints) {
@@ -549,6 +558,7 @@ if ($useRestorePoints) {
     Write-Host "  Staging resource group (source subscription): $stagingResourceGroup"
     Write-Host "  Snapshot storage type: $(if ($snapshotStorageType) { $snapshotStorageType } else { 'Azure default (ZRS where available)' })"
   }
+}
 }
 if ($sourceDiskPrefix) {
   Write-Host "  Source VM: $sourceVM"
@@ -1329,9 +1339,12 @@ function Get-CleanupInventory {
   $seen = @{}
   $initialContext = (Get-AzContext).Subscription.Id
   try {
+    Write-Host ""
+    Write-Host "Switching to source subscription $sourceSubscriptionId to look for snapshots, restored disks and restore points" -foregroundcolor green
     Set-AzContext -Subscription $sourceSubscriptionId -ErrorAction Stop | Out-Null
     $sourceSnapshotRGs = @($sourceResourceGroup, $stagingResourceGroup) | Select-Object -Unique
     foreach ($rg in $sourceSnapshotRGs) {
+      Write-Host "  Looking for snapshots in resource group $rg"
       foreach ($snapshot in @(Get-AzSnapshot -ResourceGroupName $rg -ErrorAction Stop)) {
         foreach ($match in @(Get-PreviousAzureDisks -Resources @($snapshot) -DiskSuffix $sourceSnapshotSuffix -BaseNames $diskBaseNames -CurrentDateString 'none')) {
           $full = Get-AzSnapshot -ResourceGroupName $rg -SnapshotName $match.Name -ErrorAction Stop
@@ -1343,6 +1356,7 @@ function Get-CleanupInventory {
         }
       }
     }
+    Write-Host "  Looking for restored staging disks in resource group $stagingResourceGroup"
     foreach ($disk in @(Get-AzDisk -ResourceGroupName $stagingResourceGroup -ErrorAction Stop)) {
       foreach ($match in @(Get-PreviousAzureDisks -Resources @($disk) -DiskSuffix $restoredDiskSuffix -BaseNames $diskBaseNames -CurrentDateString 'none')) {
         $full = Get-AzDisk -ResourceGroupName $stagingResourceGroup -DiskName $match.Name -ErrorAction Stop
@@ -1354,6 +1368,7 @@ function Get-CleanupInventory {
       }
     }
     if ($restorePointCollectionName) {
+      Write-Host "  Looking for restore points in collection $restorePointCollectionName"
       $collection = $null
       try {
         $collection = Get-AzRestorePointCollection -ResourceGroupName $sourceResourceGroup -Name $restorePointCollectionName -ErrorAction Stop
@@ -1370,10 +1385,12 @@ function Get-CleanupInventory {
         $inventory += [pscustomobject]@{ Kind = 'Collection'; Subscription = $sourceSubscriptionId; RG = $sourceResourceGroup; Name = $restorePointCollectionName; Id = $collection.Id; Base = ''; DateKey = ''; SourceId = ''; Pct = $null; Access = ''; AttachedTo = ''; Action = 'KEEP'; Reason = 'Collection container remains'; Outcome = '' }
       }
     }
+    Write-Host "Switching to target subscription $targetSubscriptionId to look for disks on Proxy VM $proxyVM" -foregroundcolor green
     Set-AzContext -Subscription $targetSubscriptionId -ErrorAction Stop | Out-Null
     $proxy = Get-AzVM -ResourceGroupName $targetResourceGroup -Name $proxyVM -ErrorAction Stop
     $attachedIds = @($proxy.StorageProfile.DataDisks | ForEach-Object { $_.ManagedDisk.Id })
     $proxyId = "/subscriptions/$targetSubscriptionId/resourceGroups/$targetResourceGroup/providers/Microsoft.Compute/virtualMachines/$proxyVM"
+    Write-Host "  Looking for cloned disks in resource group $targetResourceGroup"
     foreach ($disk in @(Get-AzDisk -ResourceGroupName $targetResourceGroup -ErrorAction Stop)) {
       foreach ($match in @(Get-PreviousAzureDisks -Resources @($disk) -DiskSuffix $targetDiskSuffix -BaseNames $diskBaseNames -CurrentDateString 'none')) {
         $full = Get-AzDisk -ResourceGroupName $targetResourceGroup -DiskName $match.Name -ErrorAction Stop
@@ -1440,9 +1457,10 @@ function Show-CleanupResources {
   param([array]$Inventory, [string]$Heading)
   Write-Host ""
   Write-Host $Heading -ForegroundColor Cyan
+  Write-Host "  (subscriptions: source $sourceSubscriptionId, target $targetSubscriptionId)"
   foreach ($item in @($Inventory | Sort-Object DateKey, Kind, Name)) {
-    $pct = if ($null -ne $item.Pct) { "$($item.Pct)%" } else { 'unknown' }
-    Write-Host "  $($item.Action) $($item.Kind) $($item.Subscription)/$($item.RG)/$($item.Name) (copy: $pct) $($item.Reason)"
+    $copyText = if ($item.Kind -in @('RestorePoint', 'Collection')) { '' } else { " (copy: $(if ($null -ne $item.Pct) { "$($item.Pct)%" } else { 'unknown' }))" }
+    Write-Host "  $($item.Action) $($item.Kind) $($item.RG)/$($item.Name)$copyText $($item.Reason)"
   }
   Write-Host "  Planned deletes: $(@($Inventory | Where-Object { $_.Action -eq 'DELETE' }).Count); kept: $(@($Inventory | Where-Object { $_.Action -eq 'KEEP' }).Count)"
 }
@@ -1686,7 +1704,7 @@ if ($executeConnectToAzure) {
   $proxyZone = $null
   if ($proxyVMInfo.Zones -and @($proxyVMInfo.Zones).Count -gt 0) {
     $proxyZone = @($proxyVMInfo.Zones)[0]
-    Write-Host "Proxy VM '$proxyVM' is in availability zone: $proxyZone (cloned disks will be created in this zone)" -foregroundcolor green
+    if ($cleanupMode) { Write-Host "Proxy VM '$proxyVM' is in availability zone: $proxyZone" -foregroundcolor green } else { Write-Host "Proxy VM '$proxyVM' is in availability zone: $proxyZone (cloned disks will be created in this zone)" -foregroundcolor green }
   } else {
     Write-Host "WARNING: Proxy VM '$proxyVM' is not in an availability zone. Cloned disks will use the source disk's zone, which v2 / Ultra disks need to match." -foregroundcolor yellow
   }
@@ -1774,12 +1792,13 @@ if ($executeConnectToAzure) {
     exit 9
   }
 
-  if (-not $useRestorePoints -and $sourceDisks.Count -ge 2) {
+  if (-not $cleanupMode -and -not $useRestorePoints -and $sourceDisks.Count -ge 2) {
     Write-Host ""
     Write-Host "  RECOMMENDATION: $($sourceDisks.Count) source disks detected. Consider setting" -foregroundcolor yellow
     Write-Host "  useRestorePoints = `$true in the config file for cross-disk write-order" -foregroundcolor yellow
     Write-Host "  consistency via Azure VM Restore Points." -foregroundcolor yellow
   }
+  if (-not $cleanupMode) {
   Write-Host ""
   Write-Host "Date: $date" -foregroundcolor green
   Write-Host "Source Subscription ID: $sourceSubscriptionId" -foregroundcolor green
@@ -1796,6 +1815,14 @@ if ($executeConnectToAzure) {
     Write-Host "Source Snapshot Name: $($sourceDiskToSnapshot.$disk)"
     Write-Host "Target Disk Name: $($sourceDiskToTargetDisk.$disk)"
     Write-Host ""
+  }
+  } else {
+    Write-Host ""
+    Write-Host "Cleanup scope (only names <base name>-<suffix>-<yyyy-MM-dd_HHmm> are considered):" -foregroundcolor green
+    Write-Host "  Base names: $($diskBaseNames -join ', ')"
+    Write-Host "  Snapshots: suffix '$sourceSnapshotSuffix' in $sourceSubscriptionId / $sourceResourceGroup (and staging RG $stagingResourceGroup)"
+    Write-Host "  Restored staging disks: suffix '$restoredDiskSuffix' in $sourceSubscriptionId / $stagingResourceGroup"
+    Write-Host "  Proxy clone disks: suffix '$targetDiskSuffix' in $targetSubscriptionId / $targetResourceGroup (Proxy VM: $proxyVM)"
   }
   Write-Host ""
 
@@ -1839,11 +1866,11 @@ if ($executeConnectToAzure) {
       default    { $restoreViaSnapshot = ($subscriptionsDiffer -or $zonesDiffer) }
     }
     Write-Host ""
-    Write-Host "Restore point transfer: $restorePointTransfer (subscriptions differ: $subscriptionsDiffer, zones differ: $zonesDiffer)" -foregroundcolor green
+    if (-not $cleanupMode) { Write-Host "Restore point transfer: $restorePointTransfer (subscriptions differ: $subscriptionsDiffer, zones differ: $zonesDiffer)" -foregroundcolor green }
     if ($restoreViaSnapshot) {
-      Write-Host "  Restored disks go to staging resource group '$stagingResourceGroup' in the source subscription," -foregroundcolor green
-      Write-Host "  then instant access snapshots are used to create the Proxy VM's disks." -foregroundcolor green
-      # Cleanup inventory handles missing or unreadable staging resource groups separately.
+      if (-not $cleanupMode) { Write-Host "  Restored disks go to staging resource group '$stagingResourceGroup' in the source subscription," -foregroundcolor green
+      Write-Host "  then instant access snapshots are used to create the Proxy VM's disks." -foregroundcolor green }
+      # Cleanup reads the staging resource group in its inventory, which stops with exit 26 if it cannot be read.
       if (-not $cleanupMode) {
         # Fail early if the staging resource group is missing
         $rgResponse = Invoke-AzRestMethod -Path "/subscriptions/$sourceSubscriptionId/resourcegroups/${stagingResourceGroup}?api-version=2021-04-01" -Method GET
@@ -1852,7 +1879,7 @@ if ($executeConnectToAzure) {
           exit 14
         }
       }
-    } elseif ($subscriptionsDiffer) {
+    } elseif ($subscriptionsDiffer -and -not $cleanupMode) {
       Write-Host "  WARNING: restorePointTransfer is 'direct' but the subscriptions differ. Azure does not support" -foregroundcolor yellow
       Write-Host "  restoring a disk from a restore point into a different subscription, so the clone step will fail." -foregroundcolor yellow
     }
@@ -1867,7 +1894,7 @@ if ($executeConnectToAzure) {
     $sourceVMResourceGroup = ($sourceVMId -split '/')[4]
     $vmInfo = Get-AzVM -ResourceGroupName $sourceVMResourceGroup -Name $sourceVMName -ErrorAction Stop
     $vmSize = $vmInfo.HardwareProfile.VmSize
-    Write-Host "  VM Size: $vmSize"
+    if (-not $cleanupMode) { Write-Host "  VM Size: $vmSize" }
 
     # A cleanup-only run does not create restore points, so agent readiness is irrelevant.
     # ApplicationConsistent restore points require the Azure VM Agent for a normal run.
@@ -1899,6 +1926,7 @@ if ($executeConnectToAzure) {
       }
     }
 
+    if (-not $cleanupMode) {
     $osDiskName = $vmInfo.StorageProfile.OsDisk.Name
     Write-Host ""
     Write-Host "  VM disk inventory:" -foregroundcolor green
@@ -1915,6 +1943,7 @@ if ($executeConnectToAzure) {
     Write-Host "  Total disks on VM: $(1 + $vmDataDisks.Count) (1 OS + $($vmDataDisks.Count) data)"
     Write-Host "  Included in restore point: $(1 + $sourceDisks.Count) (1 OS + $($sourceDisks.Count) data)"
     Write-Host "  Excluded from restore point: $($excludeDiskIds.Count)"
+    }
 
     # Check Azure throttle limit: max 3 restore points per VM per hour
     if (-not $resumeMode -and -not $cleanupMode) { try {
@@ -1943,7 +1972,7 @@ if ($executeConnectToAzure) {
       Write-Host "  No existing Restore Point Collection found (will be created)" -foregroundcolor green
     }
     } else {
-      Write-Host "  No new restore point requested: skipping the creation throttle check" -foregroundcolor green
+      if ($resumeMode) { Write-Host "  No new restore point requested: skipping the creation throttle check" -foregroundcolor green }
     }
   }
 }
