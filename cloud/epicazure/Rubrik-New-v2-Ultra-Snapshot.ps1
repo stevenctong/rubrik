@@ -55,6 +55,17 @@ When the subscription and zone match, the disks are restored directly into the t
 Premium SSD v2 and Ultra disks that have no zone (non-zonal) can't be attached to a non-zonal VM
 until a background copy of up to 24 hours finishes, so the script waits for it in that case.
 
+Standalone cleanup (-cleanupUnusedResources, -cleanupAllResources):
+Both switches discover resources from the configured source disk base names and the configured suffixes,
+show the exact subscription/resource group/name/action list, and require an interactive y/N confirmation.
+They never freeze Epic or create a backup. -cleanupUnusedResources keeps attached Proxy disks and their
+active dependencies, but deletes unused resources even if their configured retention has not elapsed and
+discards unfinished runs. -cleanupAllResources unmounts configured mount points, deactivates VGs, detaches
+only matching disks from the configured Proxy VM, and deletes resources whose dependencies are safe to
+remove. Both keep the restore point collection itself and disks attached to other VMs. Unknown or active
+copy dependencies are reported as kept rather than force-deleted. Changes to source disk names, prefixes
+or suffixes can leave older resources outside these exact-name filters, requiring separate manual review.
+
 Resuming an unfinished run (-ResumeLastRun, -ResumePlanOnly):
 A run is identified by the datestamp in the names of everything it creates. If a run is stopped (for
 example the terminal session drops), the script compares the disks on the Proxy VM with the restore
@@ -138,7 +149,7 @@ a SCSI rescan. It exits with code 15 before changing anything if it isn't root.
 Written by Steven Tong for usage with Rubrik
 GitHub: stevenctong
 Date: 8/30/24
-Updated: 12/23/26
+Updated: 12/29/26
 
 PRE-REQUISITES:
 1. IRIS PROD VM has the Proxy VM keys as 'authorized_keys' for SSH commands
@@ -238,6 +249,17 @@ PRE-REQUISITES:
  Same discovery as -ResumeLastRun, but prints the status and what the next steps would be and stops.
  No Azure resources are changed. It still creates a local transcript and briefly holds the run lock.
 
+ .PARAMETER cleanupUnusedResources
+ Inventory script-owned resources and delete those not attached to a VM and not needed by an active
+ dependent copy. Ignores age retention and deliberately discards unfinished resumable runs. Prints
+ the exact plan and asks for confirmation. Does not unmount or detach Proxy VM disks.
+
+ .PARAMETER cleanupAllResources
+ Inventory script-owned resources, ask for confirmation, unmount configured mount points, deactivate
+ VGs, detach only script-owned disks from the configured Proxy VM, then delete eligible resources in
+ dependency order. Disks on other VMs and resources with incomplete or unknown dependencies are kept.
+ The restore point collection container is kept. Requires root on Linux.
+
  .EXAMPLE
  sudo pwsh -File ./Rubrik-New-v2-Ultra-Snapshot.ps1 -configFile 'rubrik_az_config.psd1'
  Execute the script according to the variables in the config file. Specify
@@ -251,6 +273,14 @@ PRE-REQUISITES:
  .EXAMPLE
  sudo pwsh -File ./Rubrik-New-v2-Ultra-Snapshot.ps1 -configFile 'rubrik_az_config.psd1' -ResumeLastRun
  Show the same status, ask to continue, then carry on from the first unfinished step.
+
+ .EXAMPLE
+ pwsh -File ./Rubrik-New-v2-Ultra-Snapshot.ps1 -configFile 'rubrik_az_config.psd1' -cleanupUnusedResources
+ Show scoped inventory, confirm, and remove resources that are not attached or needed by a copy.
+
+ .EXAMPLE
+ sudo pwsh -File ./Rubrik-New-v2-Ultra-Snapshot.ps1 -configFile 'rubrik_az_config.psd1' -cleanupAllResources
+ Show scoped inventory, confirm, unmount and detach script-owned Proxy disks, then delete what is safe.
 
 EXIT CODES:
   0  Success
@@ -280,6 +310,9 @@ EXIT CODES:
   23 Timed out waiting for the restored staging disks to hydrate
   24 Failed to create an instant access snapshot of a restored disk
   25 Timed out waiting for the instant access snapshots to reach InstantAccess state
+  26 Cleanup inventory could not be read completely (nothing deleted)
+  27 Cleanup was incomplete; some planned resources remain
+  28 -cleanupAllResources was used on a host that is not Linux (it must run on the Proxy VM)
   30 Unhandled error creating a Managed Disk
   40 Failed to detach disks from the Proxy VM
   41 Failed to unmount a file system on the Proxy VM (exits before the detach)
@@ -297,7 +330,9 @@ param (
   [Parameter(Mandatory=$true)]
   [string]$configFile,
   [switch]$ResumeLastRun,
-  [switch]$ResumePlanOnly
+  [switch]$ResumePlanOnly,
+  [switch]$cleanupUnusedResources,
+  [switch]$cleanupAllResources
 )
 
 $requiredModules = @('Az.Accounts', 'Az.Compute')
@@ -313,7 +348,7 @@ Import-Module Az.Compute
 
 # Printed at the start of every run so the log shows which copy of the script ran.
 # Keep this in sync with the "Updated" date in the header when the script changes.
-$scriptUpdated = '12/23/26'
+$scriptUpdated = '12/29/26'
 
 $date = Get-Date
 # $dateString will be appended to all snapshots and managed disks
@@ -423,6 +458,27 @@ if (-not $sourceDiskPrefix -and $sourceDisks.Count -eq 0) {
 }
 # -ResumeLastRun / -ResumePlanOnly look at the Proxy VM and Azure to find an unfinished run
 $resumeMode = [bool]($ResumeLastRun -or $ResumePlanOnly)
+$cleanupMode = [bool]($cleanupUnusedResources -or $cleanupAllResources)
+if (($cleanupUnusedResources -and $cleanupAllResources) -or ($cleanupMode -and $resumeMode)) {
+  Write-Error "Choose only one of -cleanupUnusedResources, -cleanupAllResources, -ResumeLastRun or -ResumePlanOnly."
+  exit 4
+}
+if ($cleanupMode -and -not $executeConnectToAzure) {
+  Write-Error "Cleanup requires executeConnectToAzure = `$true to inventory the configured source and target subscriptions."
+  exit 4
+}
+if ($cleanupAllResources -and -not $IsLinux) {
+  Write-Error '-cleanupAllResources requires a Linux Proxy VM for unmount and LVM deactivation.'
+  exit 28
+}
+if ($cleanupMode -and (@($sourceSnapshotSuffix, $targetDiskSuffix, $restoredDiskSuffix) | Where-Object { -not $_ }).Count -gt 0) {
+  Write-Error "Cleanup suffixes must be nonempty. Check sourceSnapshotSuffix, targetDiskSuffix and restoredDiskSuffix."
+  exit 4
+}
+if ($cleanupMode -and @(@($sourceSnapshotSuffix, $targetDiskSuffix, $restoredDiskSuffix) | Sort-Object -Unique).Count -ne 3) {
+  Write-Error "Cleanup suffixes must be distinct so resource types cannot be confused."
+  exit 4
+}
 if ($resumeMode -and -not $executeConnectToAzure) {
   Write-Error "-ResumeLastRun and -ResumePlanOnly need executeConnectToAzure = `$true because they read the Proxy VM and Azure."
   exit 4
@@ -468,9 +524,13 @@ Write-Host "  Proxy disk unmount: $executeProxyDiskUnmountCommands"
 Write-Host "  Azure disk detach: $executeAzureDiskDetach"
 Write-Host "  Azure disk attach: $executeAzureDiskAttach"
 Write-Host "  Proxy mount: $executeProxyMountCommands"
+if ($cleanupMode) {
+  $cleanupName = if ($cleanupAllResources) { 'all script-owned resources' } else { 'unused script-owned resources' }
+  Write-Host "  Standalone cleanup: $cleanupName (normal execution flags ignored)" -foregroundcolor yellow
+}
 
 # The Proxy VM steps (SCSI rescan, lvm, mount, umount) need root. Check now, before anything is changed.
-if ($IsLinux -and ($executeProxyDiskUnmountCommands -or $executeAzureDiskDetach -or $executeAzureDiskAttach -or $executeProxyMountCommands)) {
+if ($IsLinux -and ($cleanupAllResources -or (-not $cleanupMode -and ($executeProxyDiskUnmountCommands -or $executeAzureDiskDetach -or $executeAzureDiskAttach -or $executeProxyMountCommands)))) {
   $currentUid = ([string](id -u)).Trim()
   if ($currentUid -ne '0') {
     Write-Error "This script must run as root because the Proxy VM steps use lvm, mount and a SCSI rescan (running as uid $currentUid). Run it with: sudo pwsh -File $PSCommandPath -configFile $configFile"
@@ -1262,6 +1322,316 @@ function Show-ResumePlan {
   Write-Host ""
 }
 
+# Standalone cleanup inventory. Only exact names made from the configured source base names and suffixes
+# are in scope. A failed Azure read stops inventory before any deletion.
+function Get-CleanupInventory {
+  $inventory = @()
+  $seen = @{}
+  $initialContext = (Get-AzContext).Subscription.Id
+  try {
+    Set-AzContext -Subscription $sourceSubscriptionId -ErrorAction Stop | Out-Null
+    $sourceSnapshotRGs = @($sourceResourceGroup, $stagingResourceGroup) | Select-Object -Unique
+    foreach ($rg in $sourceSnapshotRGs) {
+      foreach ($snapshot in @(Get-AzSnapshot -ResourceGroupName $rg -ErrorAction Stop)) {
+        foreach ($match in @(Get-PreviousAzureDisks -Resources @($snapshot) -DiskSuffix $sourceSnapshotSuffix -BaseNames $diskBaseNames -CurrentDateString 'none')) {
+          $full = Get-AzSnapshot -ResourceGroupName $rg -SnapshotName $match.Name -ErrorAction Stop
+          $key = "$sourceSubscriptionId|$rg|snapshot|$($match.Name)".ToLowerInvariant()
+          if (-not $seen.ContainsKey($key)) {
+            $inventory += [pscustomobject]@{ Kind = 'Snapshot'; Subscription = $sourceSubscriptionId; RG = $rg; Name = $match.Name; Id = $full.Id; Base = $match.BaseName; DateKey = $match.DateKey; SourceId = $full.CreationData.SourceResourceId; Pct = $full.CompletionPercent; Access = $full.SnapshotAccessState; AttachedTo = ''; Action = 'DELETE'; Reason = ''; Outcome = '' }
+            $seen[$key] = $true
+          }
+        }
+      }
+    }
+    foreach ($disk in @(Get-AzDisk -ResourceGroupName $stagingResourceGroup -ErrorAction Stop)) {
+      foreach ($match in @(Get-PreviousAzureDisks -Resources @($disk) -DiskSuffix $restoredDiskSuffix -BaseNames $diskBaseNames -CurrentDateString 'none')) {
+        $full = Get-AzDisk -ResourceGroupName $stagingResourceGroup -DiskName $match.Name -ErrorAction Stop
+        $key = "$sourceSubscriptionId|$stagingResourceGroup|disk|$($match.Name)".ToLowerInvariant()
+        if (-not $seen.ContainsKey($key)) {
+          $inventory += [pscustomobject]@{ Kind = 'RestoredDisk'; Subscription = $sourceSubscriptionId; RG = $stagingResourceGroup; Name = $match.Name; Id = $full.Id; Base = $match.BaseName; DateKey = $match.DateKey; SourceId = $full.CreationData.SourceResourceId; Pct = $full.CompletionPercent; Access = ''; AttachedTo = $full.ManagedBy; Action = 'DELETE'; Reason = ''; Outcome = '' }
+          $seen[$key] = $true
+        }
+      }
+    }
+    if ($restorePointCollectionName) {
+      $collection = $null
+      try {
+        $collection = Get-AzRestorePointCollection -ResourceGroupName $sourceResourceGroup -Name $restorePointCollectionName -ErrorAction Stop
+      } catch {
+        if ($_.Exception.Message -notmatch '(?i)(?:HTTP|StatusCode:)\s*404\b|\bResourceNotFound\b|\(NotFound\)') { throw }
+      }
+      if ($collection) {
+        if ($collection.Source.Id -and $sourceVMId -and $collection.Source.Id -ne $sourceVMId) { throw "Restore point collection $restorePointCollectionName belongs to a different VM" }
+        foreach ($rp in @(Get-CollectionRestorePoints)) {
+          if ($rp.name -match ('^' + [regex]::Escape($restorePointNamePrefix) + '-(\d{4}-\d{2}-\d{2}_\d{4})$')) {
+            $inventory += [pscustomobject]@{ Kind = 'RestorePoint'; Subscription = $sourceSubscriptionId; RG = $sourceResourceGroup; Name = $rp.name; Id = $rp.id; Base = ''; DateKey = $matches[1]; SourceId = ''; Pct = $null; Access = ''; AttachedTo = ''; Action = 'DELETE'; Reason = ''; Outcome = '' }
+          }
+        }
+        $inventory += [pscustomobject]@{ Kind = 'Collection'; Subscription = $sourceSubscriptionId; RG = $sourceResourceGroup; Name = $restorePointCollectionName; Id = $collection.Id; Base = ''; DateKey = ''; SourceId = ''; Pct = $null; Access = ''; AttachedTo = ''; Action = 'KEEP'; Reason = 'Collection container remains'; Outcome = '' }
+      }
+    }
+    Set-AzContext -Subscription $targetSubscriptionId -ErrorAction Stop | Out-Null
+    $proxy = Get-AzVM -ResourceGroupName $targetResourceGroup -Name $proxyVM -ErrorAction Stop
+    $attachedIds = @($proxy.StorageProfile.DataDisks | ForEach-Object { $_.ManagedDisk.Id })
+    $proxyId = "/subscriptions/$targetSubscriptionId/resourceGroups/$targetResourceGroup/providers/Microsoft.Compute/virtualMachines/$proxyVM"
+    foreach ($disk in @(Get-AzDisk -ResourceGroupName $targetResourceGroup -ErrorAction Stop)) {
+      foreach ($match in @(Get-PreviousAzureDisks -Resources @($disk) -DiskSuffix $targetDiskSuffix -BaseNames $diskBaseNames -CurrentDateString 'none')) {
+        $full = Get-AzDisk -ResourceGroupName $targetResourceGroup -DiskName $match.Name -ErrorAction Stop
+        $attachedTo = if ($attachedIds -contains $full.Id) { $proxyId } else { $full.ManagedBy }
+        $inventory += [pscustomobject]@{ Kind = 'CloneDisk'; Subscription = $targetSubscriptionId; RG = $targetResourceGroup; Name = $match.Name; Id = $full.Id; Base = $match.BaseName; DateKey = $match.DateKey; SourceId = $full.CreationData.SourceResourceId; Pct = $full.CompletionPercent; Access = ''; AttachedTo = $attachedTo; Action = 'DELETE'; Reason = ''; Outcome = '' }
+      }
+    }
+    return @($inventory)
+  } finally {
+    if ($initialContext) { Set-AzContext -Subscription $initialContext -ErrorAction Stop | Out-Null }
+  }
+}
+
+# A resource with a retained dependent may not be deleted until that dependent is fully hydrated.
+# Source ID is preferred. Base name and datestamp provide a conservative fallback when Azure omits it.
+function Get-CleanupDependents {
+  param($Parent, [array]$Inventory)
+  switch ($Parent.Kind) {
+    'Snapshot' { $childKind = 'CloneDisk' }
+    'RestoredDisk' { $childKind = 'Snapshot' }
+    'RestorePoint' { $childKind = 'RestoredDisk'; $extraKind = 'CloneDisk' }
+    default { return @() }
+  }
+  $children = @($Inventory | Where-Object { $_.Kind -eq $childKind -or ($extraKind -and $_.Kind -eq $extraKind) })
+  return @($children | Where-Object {
+    if ($Parent.Kind -eq 'RestorePoint') {
+      # The REST ID may have different casing or an API-generated disk restore point path.
+      # Same-run fallback is conservative when Azure does not return a comparable source ID.
+      $_.DateKey -eq $Parent.DateKey -or ($_.SourceId -and $Parent.Id -and
+        $_.SourceId.StartsWith("$($Parent.Id)/diskRestorePoints/", [System.StringComparison]::OrdinalIgnoreCase))
+    } elseif ($_.SourceId -and $Parent.Id) { $_.SourceId -eq $Parent.Id }
+    else { $_.Base -eq $Parent.Base -and $_.DateKey -eq $Parent.DateKey }
+  })
+}
+
+function Set-CleanupPlan {
+  param([array]$Inventory, [bool]$IncludeProxy)
+  foreach ($item in $Inventory) {
+    if ($item.Kind -eq 'Collection') { continue }
+    if ($item.AttachedTo) {
+      $isProxy = $item.AttachedTo -ieq "/subscriptions/$targetSubscriptionId/resourceGroups/$targetResourceGroup/providers/Microsoft.Compute/virtualMachines/$proxyVM"
+      if (-not ($IncludeProxy -and $isProxy -and $item.Kind -eq 'CloneDisk')) {
+        $item.Action = 'KEEP'
+        $item.Reason = "Attached to $($item.AttachedTo)"
+      }
+    }
+  }
+  # Walk from children to parents: a kept child with unknown/incomplete copy protects its parent.
+  foreach ($kind in @('Snapshot', 'RestoredDisk', 'RestorePoint')) {
+    foreach ($item in @($Inventory | Where-Object { $_.Kind -eq $kind -and $_.Action -eq 'DELETE' })) {
+      foreach ($child in @(Get-CleanupDependents -Parent $item -Inventory $Inventory)) {
+        if ($child.Action -eq 'KEEP' -and ($null -eq $child.Pct -or $child.Pct -lt 100)) {
+          $item.Action = 'KEEP'
+          $item.Reason = "Dependent $($child.Name) is kept and its copy is incomplete or unknown"
+          break
+        }
+      }
+    }
+  }
+  return $Inventory
+}
+
+function Show-CleanupResources {
+  param([array]$Inventory, [string]$Heading)
+  Write-Host ""
+  Write-Host $Heading -ForegroundColor Cyan
+  foreach ($item in @($Inventory | Sort-Object DateKey, Kind, Name)) {
+    $pct = if ($null -ne $item.Pct) { "$($item.Pct)%" } else { 'unknown' }
+    Write-Host "  $($item.Action) $($item.Kind) $($item.Subscription)/$($item.RG)/$($item.Name) (copy: $pct) $($item.Reason)"
+  }
+  Write-Host "  Planned deletes: $(@($Inventory | Where-Object { $_.Action -eq 'DELETE' }).Count); kept: $(@($Inventory | Where-Object { $_.Action -eq 'KEEP' }).Count)"
+}
+
+# Read each resource and dependency again immediately before removal. When an Azure read is uncertain,
+# keep it and let a later cleanup attempt handle it; never interpret an API failure as safe to delete.
+function Invoke-CleanupResources {
+  param([array]$Inventory)
+  $initialContext = (Get-AzContext).Subscription.Id
+  try {
+    foreach ($kind in @('CloneDisk', 'Snapshot', 'RestoredDisk', 'RestorePoint')) {
+      foreach ($item in @($Inventory | Where-Object { $_.Kind -eq $kind -and $_.Action -eq 'DELETE' })) {
+        $item.Outcome = 'KEPT'
+        try {
+          Set-AzContext -Subscription $item.Subscription -ErrorAction Stop | Out-Null
+          if ($kind -eq 'RestorePoint') {
+            $current = Get-AzRestorePoint -ResourceGroupName $item.RG -RestorePointCollectionName $restorePointCollectionName -Name $item.Name -ErrorAction Stop
+          } elseif ($kind -eq 'Snapshot') {
+            $current = Get-AzSnapshot -ResourceGroupName $item.RG -SnapshotName $item.Name -ErrorAction Stop
+          } else {
+            $current = Get-AzDisk -ResourceGroupName $item.RG -DiskName $item.Name -ErrorAction Stop
+            if ($current.ManagedBy -or $current.DiskState -eq 'Attached') { throw "Disk is still attached to $($current.ManagedBy)" }
+          }
+          # Dependents are read live, not from the inventory taken before the prompt. Any failed read keeps the parent.
+          foreach ($child in @(Get-CleanupDependents -Parent $item -Inventory $Inventory)) {
+            if ($child.Outcome -in @('DELETED', 'NOT FOUND')) { continue }
+            Set-AzContext -Subscription $child.Subscription -ErrorAction Stop | Out-Null
+            if ($child.Kind -eq 'Snapshot') { $livePct = (Get-AzSnapshot -ResourceGroupName $child.RG -SnapshotName $child.Name -ErrorAction Stop).CompletionPercent }
+            else { $livePct = (Get-AzDisk -ResourceGroupName $child.RG -DiskName $child.Name -ErrorAction Stop).CompletionPercent }
+            Set-AzContext -Subscription $item.Subscription -ErrorAction Stop | Out-Null
+            if ($null -eq $livePct -or $livePct -lt 100) {
+              throw "Dependent $($child.Name) is not fully copied (copy: $(if ($null -ne $livePct) { "$livePct%" } else { 'unknown' }))"
+            }
+          }
+          if ($kind -eq 'RestorePoint') { Remove-AzRestorePoint -ResourceGroupName $item.RG -RestorePointCollectionName $restorePointCollectionName -Name $item.Name -ErrorAction Stop | Out-Null }
+          elseif ($kind -eq 'Snapshot') { Remove-AzSnapshot -ResourceGroupName $item.RG -SnapshotName $item.Name -Force -ErrorAction Stop | Out-Null }
+          else { Remove-AzDisk -ResourceGroupName $item.RG -DiskName $item.Name -Force -ErrorAction Stop | Out-Null }
+          $item.Outcome = 'DELETED'
+        } catch {
+          $item.Reason = $_.Exception.Message
+          if ($_.Exception.Message -match '(?i)(?:HTTP|StatusCode:)\s*404\b|\bResourceNotFound\b|\(NotFound\)') { $item.Outcome = 'NOT FOUND' }
+          else { $item.Outcome = 'FAILED/KEPT' }
+        }
+      }
+    }
+  } finally {
+    if ($initialContext) { Set-AzContext -Subscription $initialContext -ErrorAction Stop | Out-Null }
+  }
+}
+
+
+# Proxy preparation shared by the normal disk swap and explicit full cleanup.
+function Invoke-ProxyUnmount {
+  Write-Host ""
+  Write-Host "On Proxy VM, unmounting file systems before disk detach" -foregroundcolor green
+  Write-Host "Block devices before unmount (lsblk):"
+  lsblk
+  Write-Host ""
+  Write-Host "Current mounts (df -h):"
+  df -h
+  Write-Host ""
+  foreach ($mountPoint in $MOUNT_LIST) {
+    $fullPath = "${MOUNT_BASE}${mountPoint}"
+    mountpoint -q $fullPath 2>$null
+    if ($LASTEXITCODE -ne 0) {
+      Write-Host "$fullPath is not mounted, skipping unmount" -foregroundcolor yellow
+      continue
+    }
+    Write-Host "Unmounting $fullPath..."
+    $umountOutput = umount $fullPath 2>&1
+    $umountExit = $LASTEXITCODE
+    Write-Host "umount exit code: $umountExit"
+    if ($umountExit -ne 0) {
+      Write-Host "umount output: $umountOutput" -foregroundcolor red
+      Write-Host "Processes using ${fullPath}:" -foregroundcolor red
+      fuser -vm $fullPath 2>&1
+      Write-Error "Failed to unmount $fullPath (exit code: $umountExit), exiting before disk detach..."
+      exit 41
+    }
+  }
+  Write-Host ""
+  Write-Host "Mounts after unmount (df -h):"
+  df -h
+  Write-Host ""
+  Write-Host "Sleeping 60s after unmount..." -foregroundcolor yellow
+  Start-Sleep -Seconds 60
+  Write-Host ""
+  Write-Host "Deactivating volume groups before disk detach" -foregroundcolor green
+  Write-Host "Current VGs (vgs):"
+  vgs 2>$null
+  Write-Host ""
+  foreach ($vg_name in $VG_LIST) {
+    vgs $vg_name 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+      Write-Host "VG $vg_name not found on this host, skipping deactivation" -foregroundcolor yellow
+      continue
+    }
+    Write-Host "Deactivating VG: $vg_name..."
+    $vgchangeOutput = vgchange -an $vg_name 2>&1
+    $vgchangeExit = $LASTEXITCODE
+    Write-Host "vgchange -an exit code: $vgchangeExit"
+    if ($vgchangeExit -ne 0) {
+      Write-Host "vgchange output: $vgchangeOutput" -foregroundcolor red
+      Write-Error "Failed to deactivate VG $vg_name (exit code: $vgchangeExit), exiting before disk detach..."
+      exit 42
+    }
+  }
+}
+
+
+function Invoke-ProxyDetachScriptDisks {
+  param([switch]$IncludeCurrentRun, [string[]]$AllowedDiskIds = @())
+  $stepStart = Get-Date
+  $currentTime = Get-Date -format "yyyy-MM-dd HH:mm"
+  $script:emailBody += "${currentTime}: Detaching disks from Proxy VM `n"
+  Write-Host ""
+  Write-Host "Detaching existing data disks from the Proxy VM" -foregroundcolor green
+  Write-Host "  Proxy VM: $proxyVM (RG: $targetResourceGroup)"
+
+  # Find and detach pre-existing cloned Managed Disks; full cleanup includes the current run.
+  # Only disks named exactly <base name>-<targetDiskSuffix>-<yyyy-MM-dd_HHmm> are matched.
+  # A failed lookup must stop the run here. An empty result would look like "nothing to detach" and the
+  # old disks would stay attached next to the new ones.
+  try {
+    $vm = Get-AzVM -ResourceGroupName $targetResourceGroup -Name $proxyVM -ErrorAction Stop
+  } catch {
+    Write-Error "Could not read the Proxy VM '$proxyVM' to find the disks to detach: $($_.Exception.Message)"
+    exit 40
+  }
+  Write-Host "  Current data disks on VM: $($vm.StorageProfile.DataDisks.Count)"
+  $diskPattern = '^(' + (($diskBaseNames | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')-' + [regex]::Escape($targetDiskSuffix) + '-\d{4}-\d{2}-\d{2}_\d{4}$'
+  # This run's own disks are never detached (they can already be attached when a run is resumed)
+  $currentCloneNames = if ($IncludeCurrentRun) { @() } else { @($sourceDiskToTargetDisk.Values) }
+  $disksToDetach = @($vm.StorageProfile.DataDisks |
+    Where-Object { $_.Name -match $diskPattern -and $currentCloneNames -notcontains $_.Name -and
+      (-not $IncludeCurrentRun -or $AllowedDiskIds -contains $_.ManagedDisk.Id) } |
+    ForEach-Object { $_.Name })
+  if ($disksToDetach.Count -eq 0) {
+    Write-Host "  No matching disks found to detach (pattern: $diskPattern)" -foregroundcolor yellow
+  } else {
+    Write-Host "  Found $($disksToDetach.Count) disk(s) to detach: $($disksToDetach -join ', ')"
+  }
+  # Detach all matched disks in a single REST API call
+  if ($disksToDetach.Count -gt 0) {
+    $detachList = @()
+    foreach ($diskDetach in $disksToDetach) {
+      $diskEntry = $vm.StorageProfile.DataDisks | Where-Object { $_.Name -eq $diskDetach }
+      if ($diskEntry.ManagedDisk.Id) {
+        $detachList += @{ diskId = $diskEntry.ManagedDisk.Id }
+        Write-Host "  Will detach: $diskDetach (LUN $($diskEntry.Lun))"
+      } else {
+        Write-Host "  Could not resolve resource ID for disk: $diskDetach, skipping" -foregroundcolor yellow
+      }
+    }
+    if ($detachList.Count -gt 0) {
+      $detachBody = @{ dataDisksToDetach = $detachList }
+      Write-Host "Detaching $($detachList.Count) disk(s) via attachDetachDataDisks API..."
+      $detachResult = Invoke-AttachDetachDataDisks `
+        -SubscriptionId $targetSubscriptionId `
+        -ResourceGroup $targetResourceGroup `
+        -VMName $proxyVM `
+        -Body $detachBody `
+        -MaxRetries 4 `
+        -Operation 'detach'
+      if (-not $detachResult.Success) {
+        Write-Error "Failed to detach disks: $($detachResult.Error)"
+        exit 40
+      }
+      Write-Host "Successfully detached $($detachList.Count) disk(s)" -foregroundcolor green
+    }
+  }
+  # Clean up stale SCSI device nodes from detached disks
+  Write-Host ""
+  Write-Host "Rescanning SCSI hosts to clean up detached disk nodes..." -foregroundcolor green
+  bash -c 'for host in /sys/class/scsi_host/host*/scan; do echo "- - -" > "$host"; done'
+  Write-Host "Waiting for device nodes to settle..."
+  udevadm settle
+  Write-Host ""
+  Write-Host "Block devices after detach cleanup (lsblk):"
+  lsblk
+  Write-Host ""
+  Write-Host "Sleeping 60s after detach..." -foregroundcolor yellow
+  Start-Sleep -Seconds 60
+  Write-Host ""
+  Write-Host "Detach completed in $([math]::Round(((Get-Date) - $stepStart).TotalSeconds))s" -foregroundcolor green
+} # function Invoke-ProxyDetachScriptDisks
+
+
+
 #### Login to Azure and initialization of some variables ####
 
 $currentTime = Get-Date -format "yyyy-MM-dd HH:mm"
@@ -1473,11 +1843,14 @@ if ($executeConnectToAzure) {
     if ($restoreViaSnapshot) {
       Write-Host "  Restored disks go to staging resource group '$stagingResourceGroup' in the source subscription," -foregroundcolor green
       Write-Host "  then instant access snapshots are used to create the Proxy VM's disks." -foregroundcolor green
-      # Fail early if the staging resource group is missing
-      $rgResponse = Invoke-AzRestMethod -Path "/subscriptions/$sourceSubscriptionId/resourcegroups/${stagingResourceGroup}?api-version=2021-04-01" -Method GET
-      if ($rgResponse.StatusCode -ne 200) {
-        Write-Error "Staging resource group '$stagingResourceGroup' was not found or is not readable in the source subscription (HTTP $($rgResponse.StatusCode))."
-        exit 14
+      # Cleanup inventory handles missing or unreadable staging resource groups separately.
+      if (-not $cleanupMode) {
+        # Fail early if the staging resource group is missing
+        $rgResponse = Invoke-AzRestMethod -Path "/subscriptions/$sourceSubscriptionId/resourcegroups/${stagingResourceGroup}?api-version=2021-04-01" -Method GET
+        if ($rgResponse.StatusCode -ne 200) {
+          Write-Error "Staging resource group '$stagingResourceGroup' was not found or is not readable in the source subscription (HTTP $($rgResponse.StatusCode))."
+          exit 14
+        }
       }
     } elseif ($subscriptionsDiffer) {
       Write-Host "  WARNING: restorePointTransfer is 'direct' but the subscriptions differ. Azure does not support" -foregroundcolor yellow
@@ -1496,22 +1869,25 @@ if ($executeConnectToAzure) {
     $vmSize = $vmInfo.HardwareProfile.VmSize
     Write-Host "  VM Size: $vmSize"
 
-    # ApplicationConsistent restore points require the Azure VM Agent
-    $vmStatus = Get-AzVM -ResourceGroupName $sourceVMResourceGroup -Name $sourceVMName -Status -ErrorAction Stop
-    $agentStatus = ($vmStatus.VMAgent.Statuses | Where-Object { $_.Code -like "ProvisioningState/*" }).DisplayStatus
-    if ($agentStatus -eq 'Ready') {
-      Write-Host "  VM Agent status: $agentStatus" -foregroundcolor green
-    } else {
-      Write-Error "Azure VM Agent is not ready (status: '$agentStatus'). ApplicationConsistent restore points require the VM Agent to be running. Check that the agent is installed and the VM can reach 168.63.129.16 on ports 80 and 32526."
-      exit 8
-    }
-    $boostPattern = '(Dsv6|Ddsv6|Edsv6|Esv6|Dasv7|Dadsv7|Easv7|Eadsv7|Faldsv7|Falsv7)'
-    if ($vmSize -match $boostPattern) {
-      Write-Host ""
-      Write-Host "  NOTE: VM size '$vmSize' uses Azure Boost. ApplicationConsistent mode" -foregroundcolor yellow
-      Write-Host "  uses the Azure VM Agent to quiesce I/O before snapshotting, providing" -foregroundcolor yellow
-      Write-Host "  consistency across all disks regardless of VM SKU." -foregroundcolor yellow
-      Write-Host ""
+    # A cleanup-only run does not create restore points, so agent readiness is irrelevant.
+    # ApplicationConsistent restore points require the Azure VM Agent for a normal run.
+    if (-not $cleanupMode) {
+      $vmStatus = Get-AzVM -ResourceGroupName $sourceVMResourceGroup -Name $sourceVMName -Status -ErrorAction Stop
+      $agentStatus = ($vmStatus.VMAgent.Statuses | Where-Object { $_.Code -like "ProvisioningState/*" }).DisplayStatus
+      if ($agentStatus -eq 'Ready') {
+        Write-Host "  VM Agent status: $agentStatus" -foregroundcolor green
+      } else {
+        Write-Error "Azure VM Agent is not ready (status: '$agentStatus'). ApplicationConsistent restore points require the VM Agent to be running. Check that the agent is installed and the VM can reach 168.63.129.16 on ports 80 and 32526."
+        exit 8
+      }
+      $boostPattern = '(Dsv6|Ddsv6|Edsv6|Esv6|Dasv7|Dadsv7|Easv7|Eadsv7|Faldsv7|Falsv7)'
+      if ($vmSize -match $boostPattern) {
+        Write-Host ""
+        Write-Host "  NOTE: VM size '$vmSize' uses Azure Boost. ApplicationConsistent mode" -foregroundcolor yellow
+        Write-Host "  uses the Azure VM Agent to quiesce I/O before snapshotting, providing" -foregroundcolor yellow
+        Write-Host "  consistency across all disks regardless of VM SKU." -foregroundcolor yellow
+        Write-Host ""
+      }
     }
 
     $vmDataDisks = $vmInfo.StorageProfile.DataDisks
@@ -1541,7 +1917,7 @@ if ($executeConnectToAzure) {
     Write-Host "  Excluded from restore point: $($excludeDiskIds.Count)"
 
     # Check Azure throttle limit: max 3 restore points per VM per hour
-    if (-not $resumeMode) { try {
+    if (-not $resumeMode -and -not $cleanupMode) { try {
       $existingRpc = Get-AzRestorePointCollection -ResourceGroupName $sourceResourceGroup -Name $restorePointCollectionName -ErrorAction Stop
       $existingRPs = @(Get-CollectionRestorePoints)
       if ($existingRPs -and $existingRPs.Count -gt 0) {
@@ -1567,7 +1943,7 @@ if ($executeConnectToAzure) {
       Write-Host "  No existing Restore Point Collection found (will be created)" -foregroundcolor green
     }
     } else {
-      Write-Host "  Resume mode: skipping the restore-point creation throttle check" -foregroundcolor green
+      Write-Host "  No new restore point requested: skipping the creation throttle check" -foregroundcolor green
     }
   }
 }
@@ -1629,6 +2005,57 @@ if ($resumeMode) {
   Write-Host ""
   Write-Host "Resuming run $dateString. The data in this backup is from the restore point taken at that time, no new freeze or restore point is made." -foregroundcolor green
   $emailBody += "$(Get-Date -format 'yyyy-MM-dd HH:mm'): Resuming run $dateString `n"
+}
+
+#### Standalone cleanup modes ####
+# Inventory and confirm before any Azure mutation. Never freeze Epic or run the backup pipeline here.
+if ($cleanupMode) {
+  try {
+    $resources = @(Get-CleanupInventory)
+    $resources = @(Set-CleanupPlan -Inventory $resources -IncludeProxy ([bool]$cleanupAllResources))
+  } catch {
+    Write-Error "Could not build a complete cleanup inventory: $($_.Exception.Message). Nothing was deleted."
+    exit 26
+  }
+  Show-CleanupResources -Inventory $resources -Heading 'Standalone cleanup plan (exact script-owned names only)'
+  $proxyDisksToDetach = @($resources | Where-Object { $_.Kind -eq 'CloneDisk' -and $_.Action -eq 'DELETE' -and $_.AttachedTo -ieq "/subscriptions/$targetSubscriptionId/resourceGroups/$targetResourceGroup/providers/Microsoft.Compute/virtualMachines/$proxyVM" })
+  if ($cleanupAllResources -and $proxyDisksToDetach.Count -gt 0) {
+    Write-Host "  Also unmount: $((@($MOUNT_LIST | ForEach-Object { $MOUNT_BASE + $_ })) -join ', ')" -foregroundcolor yellow
+    Write-Host "  Deactivate VGs: $($VG_LIST -join ', ')" -foregroundcolor yellow
+    Write-Host "  Detach from ${proxyVM}: $($proxyDisksToDetach.Name -join ', ')" -foregroundcolor yellow
+  }
+  $deleteCount = @($resources | Where-Object { $_.Action -eq 'DELETE' }).Count
+  $prompt = if ($cleanupAllResources -and $proxyDisksToDetach.Count -gt 0) { "Unmount, deactivate, detach $($proxyDisksToDetach.Count) Proxy disk(s), then delete $deleteCount resource(s)? (y/N)" } else { "Delete $deleteCount resource(s)? (y/N)" }
+  $answer = Read-Host $prompt
+  if ($answer -notmatch '^(y|yes)$') {
+    Write-Host 'Cleanup cancelled; no Azure resources changed.' -foregroundcolor yellow
+    exit 0
+  }
+
+  if ($cleanupAllResources -and $proxyDisksToDetach.Count -gt 0) {
+    # The configured mount and VG names are the same ones used by the normal swap. Never detach a
+    # mounted disk; stop before any delete if unmount, VG deactivation or detach fails.
+    Set-AzContext -Subscription $targetSubscriptionId -ErrorAction Stop | Out-Null
+    Invoke-ProxyUnmount
+    Invoke-ProxyDetachScriptDisks -IncludeCurrentRun -AllowedDiskIds @($proxyDisksToDetach | ForEach-Object { $_.Id })
+  }
+
+  try {
+    Invoke-CleanupResources -Inventory $resources
+  } catch {
+    Write-Host "WARNING: Cleanup stopped early: $($_.Exception.Message)" -foregroundcolor red
+  }
+  foreach ($item in $resources) {
+    if (-not $item.Outcome) { $item.Outcome = if ($item.Action -eq 'KEEP') { 'KEPT' } else { 'FAILED/KEPT' } }
+  }
+  Write-Host ""
+  Write-Host 'Standalone cleanup results' -foregroundcolor Cyan
+  foreach ($item in $resources) {
+    Write-Host "  $($item.Outcome) $($item.Kind) $($item.Subscription)/$($item.RG)/$($item.Name) $($item.Reason)"
+  }
+  Write-Host "  Deleted: $(@($resources | Where-Object { $_.Outcome -eq 'DELETED' }).Count); kept: $(@($resources | Where-Object { $_.Outcome -eq 'KEPT' }).Count); failed: $(@($resources | Where-Object { $_.Outcome -eq 'FAILED/KEPT' }).Count); not found: $(@($resources | Where-Object { $_.Outcome -eq 'NOT FOUND' }).Count)"
+  if (@($resources | Where-Object { $_.Outcome -eq 'FAILED/KEPT' }).Count -gt 0) { exit 27 }
+  exit 0
 }
 
 #### Cleanup older snapshots and restore points, and list the disks from previous runs ####
@@ -2537,138 +2964,10 @@ if ($resuming -and $executeAzureDiskAttach) {
 # https://learn.microsoft.com/en-us/rest/api/compute/virtual-machines/attach-detach-data-disks
 
 # Unmount file systems and deactivate VGs before detaching disks
-if ($executeProxyDiskUnmountCommands -and -not $resumeSkipSwap) {
-  Write-Host ""
-  Write-Host "On Proxy VM, unmounting file systems before disk detach" -foregroundcolor green
-  Write-Host "Block devices before unmount (lsblk):"
-  lsblk
-  Write-Host ""
-  Write-Host "Current mounts (df -h):"
-  df -h
-  Write-Host ""
-  foreach ($mountPoint in $MOUNT_LIST) {
-    $fullPath = "${MOUNT_BASE}${mountPoint}"
-    mountpoint -q $fullPath 2>$null
-    if ($LASTEXITCODE -ne 0) {
-      Write-Host "$fullPath is not mounted, skipping unmount" -foregroundcolor yellow
-      continue
-    }
-    Write-Host "Unmounting $fullPath..."
-    $umountOutput = umount $fullPath 2>&1
-    $umountExit = $LASTEXITCODE
-    Write-Host "umount exit code: $umountExit"
-    if ($umountExit -ne 0) {
-      Write-Host "umount output: $umountOutput" -foregroundcolor red
-      Write-Host "Processes using ${fullPath}:" -foregroundcolor red
-      fuser -vm $fullPath 2>&1
-      Write-Error "Failed to unmount $fullPath (exit code: $umountExit), exiting before disk detach..."
-      exit 41
-    }
-  }
-  Write-Host ""
-  Write-Host "Mounts after unmount (df -h):"
-  df -h
-  Write-Host ""
-  Write-Host "Sleeping 60s after unmount..." -foregroundcolor yellow
-  Start-Sleep -Seconds 60
-  Write-Host ""
-  Write-Host "Deactivating volume groups before disk detach" -foregroundcolor green
-  Write-Host "Current VGs (vgs):"
-  vgs 2>$null
-  Write-Host ""
-  foreach ($vg_name in $VG_LIST) {
-    vgs $vg_name 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-      Write-Host "VG $vg_name not found on this host, skipping deactivation" -foregroundcolor yellow
-      continue
-    }
-    Write-Host "Deactivating VG: $vg_name..."
-    $vgchangeOutput = vgchange -an $vg_name 2>&1
-    $vgchangeExit = $LASTEXITCODE
-    Write-Host "vgchange -an exit code: $vgchangeExit"
-    if ($vgchangeExit -ne 0) {
-      Write-Host "vgchange output: $vgchangeOutput" -foregroundcolor red
-      Write-Error "Failed to deactivate VG $vg_name (exit code: $vgchangeExit), exiting before disk detach..."
-      exit 42
-    }
-  }
-}
+if ($executeProxyDiskUnmountCommands -and -not $resumeSkipSwap) { Invoke-ProxyUnmount }
 
-if ($executeAzureDiskDetach -and -not $resumeSkipSwap) {
-  $stepStart = Get-Date
-  $currentTime = Get-Date -format "yyyy-MM-dd HH:mm"
-  $emailBody += "${currentTime}: Detaching disks from Proxy VM `n"
-  Write-Host ""
-  Write-Host "Detaching existing data disks from the Proxy VM" -foregroundcolor green
-  Write-Host "  Proxy VM: $proxyVM (RG: $targetResourceGroup)"
-
-  # Find and detach pre-existing cloned Managed Disks from earlier runs of this script.
-  # Only disks named exactly <base name>-<targetDiskSuffix>-<yyyy-MM-dd_HHmm> are matched.
-  # A failed lookup must stop the run here. An empty result would look like "nothing to detach" and the
-  # old disks would stay attached next to the new ones.
-  try {
-    $vm = Get-AzVM -ResourceGroupName $targetResourceGroup -Name $proxyVM -ErrorAction Stop
-  } catch {
-    Write-Error "Could not read the Proxy VM '$proxyVM' to find the disks to detach: $($_.Exception.Message)"
-    exit 40
-  }
-  Write-Host "  Current data disks on VM: $($vm.StorageProfile.DataDisks.Count)"
-  $diskPattern = '^(' + (($diskBaseNames | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')-' + [regex]::Escape($targetDiskSuffix) + '-\d{4}-\d{2}-\d{2}_\d{4}$'
-  # This run's own disks are never detached (they can already be attached when a run is resumed)
-  $currentCloneNames = @($sourceDiskToTargetDisk.Values)
-  $disksToDetach = @($vm.StorageProfile.DataDisks |
-    Where-Object { $_.Name -match $diskPattern -and $currentCloneNames -notcontains $_.Name } |
-    ForEach-Object { $_.Name })
-  if ($disksToDetach.Count -eq 0) {
-    Write-Host "  No matching disks found to detach (pattern: $diskPattern)" -foregroundcolor yellow
-  } else {
-    Write-Host "  Found $($disksToDetach.Count) disk(s) to detach: $($disksToDetach -join ', ')"
-  }
-  # Detach all matched disks in a single REST API call
-  if ($disksToDetach.Count -gt 0) {
-    $detachList = @()
-    foreach ($diskDetach in $disksToDetach) {
-      $diskEntry = $vm.StorageProfile.DataDisks | Where-Object { $_.Name -eq $diskDetach }
-      if ($diskEntry.ManagedDisk.Id) {
-        $detachList += @{ diskId = $diskEntry.ManagedDisk.Id }
-        Write-Host "  Will detach: $diskDetach (LUN $($diskEntry.Lun))"
-      } else {
-        Write-Host "  Could not resolve resource ID for disk: $diskDetach, skipping" -foregroundcolor yellow
-      }
-    }
-    if ($detachList.Count -gt 0) {
-      $detachBody = @{ dataDisksToDetach = $detachList }
-      Write-Host "Detaching $($detachList.Count) disk(s) via attachDetachDataDisks API..."
-      $detachResult = Invoke-AttachDetachDataDisks `
-        -SubscriptionId $targetSubscriptionId `
-        -ResourceGroup $targetResourceGroup `
-        -VMName $proxyVM `
-        -Body $detachBody `
-        -MaxRetries 4 `
-        -Operation 'detach'
-      if (-not $detachResult.Success) {
-        Write-Error "Failed to detach disks: $($detachResult.Error)"
-        exit 40
-      }
-      Write-Host "Successfully detached $($detachList.Count) disk(s)" -foregroundcolor green
-    }
-  }
-  # Clean up stale SCSI device nodes from detached disks
-  Write-Host ""
-  Write-Host "Rescanning SCSI hosts to clean up detached disk nodes..." -foregroundcolor green
-  bash -c 'for host in /sys/class/scsi_host/host*/scan; do echo "- - -" > "$host"; done'
-  Write-Host "Waiting for device nodes to settle..."
-  udevadm settle
-  Write-Host ""
-  Write-Host "Block devices after detach cleanup (lsblk):"
-  lsblk
-  Write-Host ""
-  Write-Host "Sleeping 60s after detach..." -foregroundcolor yellow
-  Start-Sleep -Seconds 60
-  Write-Host ""
-  Write-Host "Detach completed in $([math]::Round(((Get-Date) - $stepStart).TotalSeconds))s" -foregroundcolor green
-} # if ($executeAzureDiskDetach)
-
+# Detach matching script-owned managed disks and rescan devices
+if ($executeAzureDiskDetach -and -not $resumeSkipSwap) { Invoke-ProxyDetachScriptDisks }
 
 #### Attach Managed Disk to proxy VM ####
 # Uses the attachDetachDataDisks REST API (only requires attachDetachDataDisks/action permission)

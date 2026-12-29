@@ -104,7 +104,12 @@
     sourceSnapshotSuffix = 'rubrik-snap'
 
     # Cloned disks will be named: <base name>-<targetDiskSuffix>-<dateString>
-    # Cleanup only touches disks and snapshots named exactly this way.
+    # Cleanup only touches resources whose full names match the configured base name and suffix.
+    # -cleanupUnusedResources keeps attached Proxy VM disks and active dependencies, but ignores
+    # snapshot/restore-point retention for unused resources. -cleanupAllResources also unmounts,
+    # deactivates VGs and detaches this script's disks from the configured Proxy VM.
+    # Both switches first list exactly what they found and require interactive y/N confirmation.
+    # They leave the restore point collection itself and any disk attached to another VM.
     targetDiskSuffix = 'rubrik-disk'
 
     ### IRIS ODB ###
